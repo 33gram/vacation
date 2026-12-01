@@ -92,7 +92,9 @@ _SIGN_REJECTED = [
     ("usage", 3, "ck_leave_balance_entries_negative_types"),
     ("manual_adjustment", 0, "ck_leave_balance_entries_nonzero_types"),
     ("recalculation", 0, "ck_leave_balance_entries_nonzero_types"),
-    ("termination_closeout", 0, "ck_leave_balance_entries_nonzero_types"),
+    # Отметка фиксации - ровно ноль (FR-EMP-004/6, миграция 0012).
+    ("termination_closeout", -14, "ck_leave_balance_entries_zero_types"),
+    ("termination_closeout", 3, "ck_leave_balance_entries_zero_types"),
 ]
 
 _SIGN_ACCEPTED = [
@@ -104,8 +106,7 @@ _SIGN_ACCEPTED = [
     ("manual_adjustment", "-2.50"),
     ("recalculation", "1"),
     ("recalculation", "-1"),
-    ("termination_closeout", "-14"),
-    ("termination_closeout", "3"),
+    ("termination_closeout", "0"),
 ]
 
 
@@ -183,7 +184,8 @@ async def test_reason_may_be_absent_for_system_events(db_session, entry_type: st
 @pytest.mark.parametrize("entry_type", sorted(_ACTOR_TYPES))
 async def test_actor_is_required_for_events_made_by_a_person(db_session, entry_type: str) -> None:
     ctx = await make_context(db_session)
-    row = {**_full_row(ctx, entry_type, 1), "actor_account_id": None}
+    quantity = 0 if entry_type == "termination_closeout" else 1
+    row = {**_full_row(ctx, entry_type, quantity), "actor_account_id": None}
 
     message = await _rejected_by(db_session, row)
 

@@ -187,10 +187,12 @@ async def deactivate_employee(
     employee_id: int,
     payload: EmployeeDeactivate,
     session: AsyncSession = Depends(get_db_session),
-    _: Account = Depends(_require_employee_admin),
+    account: Account = Depends(_require_employee_admin),
 ) -> EmployeeOut:
     try:
-        employee = await employee_service.deactivate_employee(session, employee_id, payload)
+        employee = await employee_service.deactivate_employee(
+            session, employee_id, payload, actor_account_id=account.id
+        )
     except employee_service.EmployeeNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ValueError as exc:

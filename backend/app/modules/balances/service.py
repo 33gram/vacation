@@ -20,6 +20,12 @@ T-M2-08, `FR-BAL-001`, `FR-BAL-002`, `FR-BAL-004`).
 начальные остатки при импорте (`T-M1-36`) пишутся вместе с карточкой
 сотрудника одной транзакцией, а не по одному коммиту на событие.
 
+УВОЛЬНЕНИЕ (`FR-EMP-004/5`, `T-M1-37`). `record_termination_closeout` пишет отметку
+`termination_closeout` с `quantity` = 0: остаток она не меняет, начисленным не считается (в
+`ALREADY_ACCRUED_ENTRY_TYPES` не входит) и пересчёт при смене даты приёма не блокирует.
+Остаток уволенного - обычная сумма событий на дату увольнения; дату чтения ограничивает слой
+API (`router.py`), функции этого модуля её не ограничивают.
+
 НАЧИСЛЕНИЕ (T-M2-05, `T-M2-21`). `accrue_leave` пишет по событию `accrual` на
 КАЖДЫЙ ещё не записанный шаг накопления рабочего года (`accrual.accrual_steps`),
 датированному днём шага. Количество шага — РАЗНОСТЬ между тем, сколько должно
@@ -62,6 +68,7 @@ from app.models.leave_balance_entry import (
     INITIAL_IMPORT,
     MANUAL_ADJUSTMENT,
     RECALCULATION,
+    TERMINATION_CLOSEOUT,
     LeaveBalanceEntry,
 )
 from app.models.leave_type import LeaveType
@@ -423,6 +430,67 @@ async def import_initial_balance(
         )
     )
     await session.flush()
+
+
+async def record_termination_closeout(
+    session: AsyncSession,
+    *,
+    employee_id: int,
+    termination_date: datetime.date,
+    actor_account_id: int | None,
+) -> None:
+    """Отметка фиксации остатка при увольнении (`FR-EMP-004/5`, `T-M1-37`): ОДНО событие
+    `termination_closeout` с `quantity` = 0 по основному виду, в рабочий год, в который попадает
+    дата увольнения; `entry_date` - дата увольнения (в том числе будущая, `/9`). Единственное
+    место записи этого типа (сторож `test_balance_journal_guard.py`).
+
+    Отметка записывает ФАКТ и остатка не меняет (`/6`): ни нуля, ни минуса она не трогает
+    (`/7`), поэтому остаток не читается и начисление здесь не доводится. Отметка одна, а не по
+    каждому виду: величины читаются остатком по виду (ВЫБРАНО, раздел 13 п. 44).
+
+    Отказы (`BalanceEntryError`, ничего не записано): нет автора, сотрудника нет, дата раньше
+    приёма; `LeaveTypeNotSeededError` - нет основного вида. Повторную деактивацию отсекает
+    вызывающий: функция второй отметки сама не замечает. Только `flush`, транзакцией владеет
+    вызывающий: карточка и отметка пишутся одной транзакцией."""
+    if actor_account_id is None:
+        raise BalanceEntryError("Не указан автор фиксации остатка.")
+    leave_type_id = await session.scalar(
+        select(LeaveType.id).where(LeaveType.code == MAIN_LEAVE_TYPE_CODE)
+    )
+    if leave_type_id is None:
+        raise LeaveTypeNotSeededError(
+            f"В справочнике нет основного вида отпуска {MAIN_LEAVE_TYPE_CODE!r}."
+        )
+    year_start, year_end = await get_working_year(session, employee_id, termination_date)
+    session.add(
+        LeaveBalanceEntry(
+            employee_id=employee_id,
+            leave_type_id=leave_type_id,
+            working_year_start=year_start,
+            working_year_end=year_end,
+            entry_type=TERMINATION_CLOSEOUT,
+            quantity=Decimal(0),
+            entry_date=termination_date,
+            reason=f"Фиксация остатка на дату увольнения {termination_date:%d.%m.%Y}",
+            actor_account_id=actor_account_id,
+        )
+    )
+    await session.flush()
+
+
+async def has_termination_closeout(session: AsyncSession, employee_id: int) -> bool:
+    """Есть ли у сотрудника отметка фиксации (`FR-EMP-004/10`): у деактивированных до
+    `T-M1-37` её нет, и называть их остаток зафиксированным нельзя."""
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    LeaveBalanceEntry.employee_id == employee_id,
+                    LeaveBalanceEntry.entry_type == TERMINATION_CLOSEOUT,
+                )
+            )
+        )
+    )
 
 
 async def _lock_employee(session: AsyncSession, employee_id: int) -> Employee | None:
@@ -906,6 +974,10 @@ async def recalculate_balance(
         # тот, с которым умеет работать закрывающая арифметика ниже, поэтому
         # наборы обязаны совпадать.
         and event.entry_type not in ALREADY_ACCRUED_ENTRY_TYPES
+        # Отметка фиксации (`T-M1-37`) не блокирует: величины она не несёт, на остаток ни
+        # одного года не влияет, а убрать её из добавляемого журнала нельзя - иначе дату приёма
+        # уволенного нельзя было бы исправить никогда. Она остаётся приписанной к прежнему году.
+        and event.entry_type != TERMINATION_CLOSEOUT
     ]
     if blocking:
         listed = "; ".join(

@@ -81,6 +81,14 @@ class EmployeeBalancesOut(BaseModel):
     # `forecast_accrual`), `history` и `accrual_years` - записанное до `today`. Признак называет
     # сервер: клиент дат не сравнивает (`T-M2-13`).
     is_forecast: bool
+    # Дата увольнения сотрудника; `None` - не деактивирован. Может быть позже бизнес-дня.
+    termination_date: datetime.date | None
+    # `True` - запрошенная дата (`as_of` или, без неё, бизнес-день) позже даты увольнения, и
+    # ответ дан НА ДАТУ УВОЛЬНЕНИЯ (`as_of` - она же), а не на запрошенную (`FR-EMP-004/8`):
+    # подмена названа явно, молча она не делается.
+    capped_at_termination: bool
+    # Есть ли отметка фиксации остатка (`FR-EMP-004/10`); у деактивированных до `T-M1-37` - нет.
+    has_termination_closeout: bool
     balances: list[LeaveTypeBalanceOut]
 
 

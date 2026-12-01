@@ -43,12 +43,8 @@ async def test_deactivate_employee_succeeds(db_session, api_client) -> None:
     (T-M1-27) checks on every request, so a terminated employee is
     refused everything, not specifically "a new leave request" (FR-REQ
     doesn't exist yet to make a request with). The other half -
-    "зафиксировать итоговый остаток неиспользованного отпуска на дату
-    увольнения" - is NOT tested here or anywhere: it isn't implemented.
-    T-M1-12's own commit message (already done) names T-M1-37 as the
-    task that will add it, blocked on the leave_balance_entries table
-    (T-M2-02/T-M2-05) not existing until M2 - not a gap this branch
-    found."""
+    the balance closeout mark - lives in `test_termination_closeout.py`
+    (`T-M1-37`, `FR-EMP-004/5`)."""
     department = await make_department(db_session)
     employee = await make_employee(
         db_session, email="deact-target1@company.local", department_id=department.id
@@ -292,7 +288,8 @@ async def _deactivation_target(db_session, email: str, hire_date: datetime.date)
 
 async def _seed_balance_events(db_session, employee_id: int) -> None:
     """Два события журнала (начисление и списание) до отказа: проверка «журнал не тронут» без
-    них доказывала бы только ноль (`deactivate_employee` в журнал сегодня не пишет, `T-M1-37`)."""
+    них доказывала бы только ноль. Отметку фиксации (`T-M1-37`) деактивация пишет только после
+    всех отказов (`FR-EMP-004/5`)."""
     leave_type_id = (
         await db_session.execute(text("SELECT id FROM leave_types WHERE code = 'annual_paid'"))
     ).scalar_one()

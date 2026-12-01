@@ -50,6 +50,7 @@ from app.modules.balances.service import (
     get_balance,
     get_total_balance,
     get_working_year,
+    has_termination_closeout,
     list_entries,
     list_leave_type_ids_with_events,
 )
@@ -80,7 +81,9 @@ async def get_employee_balances(
             "Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не "
             "меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ "
             "(FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи, заявки и "
-            "запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400."
+            "запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного "
+            "дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, "
+            "capped_at_termination=true)."
         ),
     ),
     session: AsyncSession = Depends(get_db_session),
@@ -96,7 +99,15 @@ async def get_employee_balances(
     # Пояс читается ОДИН раз и идёт и в «сегодня», и в барьер начисления (PR #198).
     zone = await business_zone(session)
     today = await business_today(session, zone=zone)
-    on_date = as_of or today
+    requested = as_of or today
+    # Состояние уволенного заморожено на дате увольнения (`FR-EMP-004/8`): ограничение ДО
+    # признака прогноза и предела горизонта - они считаются по дате, на которую дан ответ. Дата
+    # увольнения позже бизнес-дня остаётся прогнозом и перестаёт им быть, когда наступит.
+    # ГРАНИЦА: событие с `entry_date` позже даты увольнения (например, корректировка с датой по
+    # умолчанию) в замороженное состояние не входит (раздел 13 п. 44).
+    termination = employee.termination_date
+    capped = termination is not None and requested > termination
+    on_date = termination if capped else requested
     is_forecast = on_date > today
     # Предел горизонта проверяется ДО любой записи: отказ ничего не пишет (`FR-BAL-002/2`).
     if is_forecast and on_date > add_years(today, FORECAST_HORIZON_YEARS):
@@ -229,6 +240,9 @@ async def get_employee_balances(
         as_of=on_date,
         today=today,
         is_forecast=is_forecast,
+        termination_date=termination,
+        capped_at_termination=capped,
+        has_termination_closeout=await has_termination_closeout(session, employee_id),
         balances=out,
     )
 

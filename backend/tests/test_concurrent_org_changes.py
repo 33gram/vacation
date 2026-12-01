@@ -83,6 +83,23 @@ async def _run_racing_pair(coro_a: Awaitable, coro_b: Awaitable) -> list:
     return await asyncio.gather(_released(coro_a), _released(coro_b), return_exceptions=True)
 
 
+async def _make_actor(session: AsyncSession, marker: str) -> int:
+    """Настоящий автор для деактивации: она пишет отметку фиксации с `actor_account_id`
+    (`T-M1-37`), и `_UNUSED_ACTOR` не прошёл бы внешний ключ."""
+    actor = Account(login=f"race-actor-{marker}", auth_type="local", role="hr_admin")
+    session.add(actor)
+    await session.flush()
+    return actor.id
+
+
+async def _delete_journal(session: AsyncSession, employee_ids: list[int]) -> None:
+    """Тесты гонок пишут в настоящую базу: события журнала удаляются до карточек."""
+    for employee_id in employee_ids:
+        await session.execute(
+            text("DELETE FROM leave_balance_entries WHERE employee_id = :id"), {"id": employee_id}
+        )
+
+
 async def test_concurrent_department_parent_swap_rejects_one_and_avoids_cycle() -> None:
     engine = get_engine()
     marker = uuid.uuid4().hex[:12]
@@ -289,6 +306,7 @@ async def test_concurrent_deactivate_and_assign_subordinate_never_leaves_bad_sta
                 Account(employee_id=employee_b.id, auth_type="ldap", role="employee"),
             ]
         )
+        actor_id = await _make_actor(setup, marker)
         await setup.commit()
         employee_a_id, employee_b_id = employee_a.id, employee_b.id
         department_id = department.id
@@ -312,7 +330,9 @@ async def test_concurrent_deactivate_and_assign_subordinate_never_leaves_bad_sta
             )
 
             results = await _run_racing_pair(
-                employee_service.deactivate_employee(session_1, employee_a_id, deactivate_payload),
+                employee_service.deactivate_employee(
+                    session_1, employee_a_id, deactivate_payload, actor_account_id=actor_id
+                ),
                 employee_service.update_employee(
                     session_2, employee_b_id, assign_payload, actor_account_id=_UNUSED_ACTOR
                 ),
@@ -335,6 +355,7 @@ async def test_concurrent_deactivate_and_assign_subordinate_never_leaves_bad_sta
         )
     finally:
         async with _fresh_session(engine) as cleanup:
+            await _delete_journal(cleanup, [employee_a_id, employee_b_id])
             await cleanup.execute(
                 delete(Account).where(Account.employee_id.in_([employee_a_id, employee_b_id]))
             )
@@ -347,6 +368,7 @@ async def test_concurrent_deactivate_and_assign_subordinate_never_leaves_bad_sta
                 )
             )
             await cleanup.execute(delete(Department).where(Department.name == department_name))
+            await cleanup.execute(delete(Account).where(Account.id == actor_id))
             await cleanup.commit()
 
 
@@ -421,6 +443,7 @@ async def test_concurrent_deactivate_and_assign_department_head_never_leaves_bad
         setup.add(employee_a)
         await setup.flush()
         setup.add(Account(employee_id=employee_a.id, auth_type="ldap", role="employee"))
+        actor_id = await _make_actor(setup, marker)
         await setup.commit()
         employee_a_id = employee_a.id
         department_id = department.id
@@ -436,7 +459,9 @@ async def test_concurrent_deactivate_and_assign_department_head_never_leaves_bad
             )
 
             results = await _run_racing_pair(
-                employee_service.deactivate_employee(session_1, employee_a_id, deactivate_payload),
+                employee_service.deactivate_employee(
+                    session_1, employee_a_id, deactivate_payload, actor_account_id=actor_id
+                ),
                 department_service.update_department(
                     session_2, department_id, assign_head_payload
                 ),
@@ -458,6 +483,7 @@ async def test_concurrent_deactivate_and_assign_department_head_never_leaves_bad
         )
     finally:
         async with _fresh_session(engine) as cleanup:
+            await _delete_journal(cleanup, [employee_a_id])
             await cleanup.execute(delete(Account).where(Account.employee_id == employee_a_id))
             # Взаимная ссылка (employees.department_id -> departments.id
             # И, если гонку выиграло назначение руководителя, departments.
@@ -474,6 +500,84 @@ async def test_concurrent_deactivate_and_assign_department_head_never_leaves_bad
                 delete(Employee).where(Employee.personnel_number == personnel_number_a)
             )
             await cleanup.execute(delete(Department).where(Department.name == department_name))
+            await cleanup.execute(delete(Account).where(Account.id == actor_id))
+            await cleanup.commit()
+
+
+async def test_concurrent_double_deactivation_writes_exactly_one_closeout_mark(
+    monkeypatch,
+) -> None:
+    """`FR-EMP-004/5` (`T-M1-37`): две параллельные деактивации одного сотрудника - обе проходят
+    проверку статуса по своему снимку (барьер на чтении учётной записи это гарантирует), но
+    статус перечитывается под `lock_management_chain`: одна отклоняется, отметка одна. Без
+    перечитывания обе успешны и отметок две."""
+    barrier = asyncio.Barrier(2)
+    original_account_lookup = employee_service.get_account_by_employee_id
+
+    async def _synced_account_lookup(*args: object, **kwargs: object):
+        result = await original_account_lookup(*args, **kwargs)
+        await barrier.wait()
+        return result
+
+    monkeypatch.setattr(employee_service, "get_account_by_employee_id", _synced_account_lookup)
+
+    engine = get_engine()
+    marker = uuid.uuid4().hex[:12]
+    department_name = f"Race Twice Dept {marker}"
+
+    async with _fresh_session(engine) as setup:
+        department = Department(name=department_name)
+        setup.add(department)
+        await setup.flush()
+        employee = Employee(
+            full_name="Race Twice",
+            personnel_number=f"RACE-TWICE-{marker}",
+            department_id=department.id,
+            position="Engineer",
+            hire_date=datetime.date(2024, 1, 1),
+            email=f"race-twice-{marker}@company.local",
+            work_schedule_type="standard",
+        )
+        setup.add(employee)
+        await setup.flush()
+        setup.add(Account(employee_id=employee.id, auth_type="ldap", role="employee"))
+        actor_id = await _make_actor(setup, marker)
+        await setup.commit()
+        employee_id = employee.id
+
+    try:
+        async with AsyncExitStack() as stack:
+            session_1 = await stack.enter_async_context(_fresh_session(engine))
+            session_2 = await stack.enter_async_context(_fresh_session(engine))
+            payload = EmployeeDeactivate(termination_date=datetime.date(2024, 6, 1))
+            results = await _run_racing_pair(
+                employee_service.deactivate_employee(
+                    session_1, employee_id, payload, actor_account_id=actor_id
+                ),
+                employee_service.deactivate_employee(
+                    session_2, employee_id, payload, actor_account_id=actor_id
+                ),
+            )
+
+        failures = [r for r in results if isinstance(r, Exception)]
+        assert len(failures) == 1, f"expected exactly one rejection, got {results!r}"
+        assert isinstance(failures[0], ValueError), failures[0]
+        async with _fresh_session(engine) as verify:
+            marks = await verify.scalar(
+                text(
+                    "SELECT count(*) FROM leave_balance_entries "
+                    "WHERE employee_id = :id AND entry_type = 'termination_closeout'"
+                ),
+                {"id": employee_id},
+            )
+        assert marks == 1
+    finally:
+        async with _fresh_session(engine) as cleanup:
+            await _delete_journal(cleanup, [employee_id])
+            await cleanup.execute(delete(Account).where(Account.employee_id == employee_id))
+            await cleanup.execute(delete(Employee).where(Employee.id == employee_id))
+            await cleanup.execute(delete(Department).where(Department.name == department_name))
+            await cleanup.execute(delete(Account).where(Account.id == actor_id))
             await cleanup.commit()
 
 

@@ -630,3 +630,139 @@ describe("the default termination date is the server's business day (T-M2-38)", 
     expect(sent).toEqual(["2026-11-15"]);
   });
 });
+
+describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", () => {
+  const TERMINATED = {
+    ...EMPLOYEE,
+    employment_status: "terminated",
+    termination_date: "2026-06-15",
+  };
+
+  function balances(overrides: Record<string, unknown> = {}, total = "12.50") {
+    return {
+      employee_id: 2,
+      as_of: "2026-06-15",
+      today: "2026-07-01",
+      is_forecast: false,
+      termination_date: "2026-06-15",
+      capped_at_termination: false,
+      has_termination_closeout: true,
+      balances: [
+        {
+          leave_type_id: 1,
+          code: "annual_paid",
+          name: "Ежегодный оплачиваемый",
+          unit: "calendar_days",
+          working_year_start: "2026-03-10",
+          working_year_end: "2027-03-10",
+          balance: "4.00",
+          total_balance: total,
+          forecast_accrual: null,
+          history: [],
+          accrual_years: [],
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  function mockCard(response: { status: number; body: unknown }, employee: unknown = TERMINATED) {
+    const requested: string[] = [];
+    setAccessToken("token");
+    setFetchHandler((method, pathname, _init, search) => {
+      if (method === "GET" && pathname === "/api/auth/me") {
+        return { status: 200, body: meResponse({ role: "hr_admin", must_change_password: false }) };
+      }
+      if (method === "GET" && pathname === "/api/departments") {
+        return { status: 200, body: DEPARTMENTS };
+      }
+      if (method === "GET" && pathname === "/api/employees") {
+        return { status: 200, body: [MANAGER, employee] };
+      }
+      if (method === "GET" && pathname === "/api/employees/2") {
+        return { status: 200, body: employee };
+      }
+      if (method === "GET" && pathname === "/api/employees/2/balances") {
+        requested.push(search.toString());
+        return response;
+      }
+      return null;
+    });
+    return requested;
+  }
+
+  async function block() {
+    return within(await screen.findByRole("region", { name: "Остаток отпуска на дату увольнения" }));
+  }
+
+  it("shows the balance by type, marked as recorded at the termination date", async () => {
+    const requested = mockCard({ status: 200, body: balances() });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(await section.findByText("Зафиксировано на дату увольнения 15.06.2026")).toBeInTheDocument();
+    expect(section.getByText("Ежегодный оплачиваемый")).toBeInTheDocument();
+    expect(section.getByText("12,5 кал. дн.")).toBeInTheDocument();
+    expect(section.getByText("4 кал. дн.")).toBeInTheDocument();
+    expect(section.getByText("За рабочий год 10.03.2026 — 10.03.2027")).toBeInTheDocument();
+    expect(section.queryByText(/использованный авансом/)).not.toBeInTheDocument();
+    expect(section.queryByRole("button")).not.toBeInTheDocument(); // только чтение
+    expect(requested).toEqual(["as_of=2026-06-15"]);
+  });
+
+  it("says that a negative balance is withheld outside the system", async () => {
+    mockCard({ status: 200, body: balances({}, "-3.00") });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(await section.findByText("-3 кал. дн.")).toBeInTheDocument();
+    expect(section.getByText(/вне Системы \(ст\. 137 ТК РФ\)/)).toBeInTheDocument();
+  });
+
+  it("calls a future date a forecast and not recorded, even with the mark", async () => {
+    const body = balances({ is_forecast: true });
+    body.balances = [{ ...body.balances[0]!, forecast_accrual: "7.00" }] as never;
+    mockCard({ status: 200, body });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(
+      await section.findByText("Дата увольнения ещё не наступила: остаток расчётный"),
+    ).toBeInTheDocument();
+    expect(section.getByText("12,5 кал. дн. (прогноз)")).toBeInTheDocument();
+    expect(section.queryByText(/Зафиксировано/)).not.toBeInTheDocument();
+  });
+
+  it("does not call the balance recorded without the closeout mark", async () => {
+    mockCard({ status: 200, body: balances({ has_termination_closeout: false }) });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(await section.findByText("Отметки о фиксации в журнале нет")).toBeInTheDocument();
+    expect(section.queryByText(/Зафиксировано/)).not.toBeInTheDocument();
+  });
+
+  it("shows the server's refusal when the date is beyond the forecast horizon", async () => {
+    mockCard({
+      status: 400,
+      body: { detail: "as_of: Прогноз считается не дальше чем на 5 лет вперёд." },
+    });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(
+      await section.findByText("Прогноз считается не дальше чем на 5 лет вперёд."),
+    ).toBeInTheDocument();
+  });
+
+  it("is not drawn for an active employee, and the balance is not requested", async () => {
+    const requested = mockCard({ status: 200, body: balances() }, EMPLOYEE);
+    renderApp("/employees/2");
+    await screen.findByRole("heading", { name: "Петров Пётр Петрович" });
+
+    expect(
+      screen.queryByRole("region", { name: "Остаток отпуска на дату увольнения" }),
+    ).not.toBeInTheDocument();
+    expect(requested).toEqual([]);
+  });
+});

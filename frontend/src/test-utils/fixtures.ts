@@ -136,6 +136,9 @@ export function balancesResponse(
     as_of: "2026-10-26",
     today: "2026-10-26",
     is_forecast: false,
+    termination_date: null,
+    capped_at_termination: false,
+    has_termination_closeout: false,
     balances,
     ...overrides,
   };

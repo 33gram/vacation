@@ -13,6 +13,7 @@ import { EmployeeForm } from "../components/EmployeeForm";
 import type { EmployeeFormValues } from "../components/EmployeeForm";
 import { parseEmployeeFormError } from "../components/employeeFormError";
 import type { EmployeeFormSubmitError } from "../components/employeeFormError";
+import { TerminatedBalanceBlock } from "../components/TerminatedBalanceBlock";
 import { departmentNameById } from "../entities/department";
 import {
   AUTH_TYPE_LABELS,
@@ -260,6 +261,10 @@ export function EmployeeCardPage() {
             </Descriptions>
           </Col>
         </Row>
+      )}
+
+      {!isEditing && employee.employment_status === "terminated" && employee.termination_date && (
+        <TerminatedBalanceBlock employeeId={employee.id} terminationDate={employee.termination_date} />
       )}
     </div>
   );

@@ -607,6 +607,12 @@ export interface components {
             today: string;
             /** Is Forecast */
             is_forecast: boolean;
+            /** Termination Date */
+            termination_date: string | null;
+            /** Capped At Termination */
+            capped_at_termination: boolean;
+            /** Has Termination Closeout */
+            has_termination_closeout: boolean;
             /** Balances */
             balances: components["schemas"]["LeaveTypeBalanceOut"][];
         };
@@ -1400,7 +1406,7 @@ export interface operations {
     get_employee_balances_api_employees__employee_id__balances_get: {
         parameters: {
             query?: {
-                /** @description Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ (FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи, заявки и запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. */
+                /** @description Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ (FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи, заявки и запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, capped_at_termination=true). */
                 as_of?: string | null;
             };
             header?: never;

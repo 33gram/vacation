@@ -103,8 +103,13 @@ async def get_employee_balances(
     # Состояние уволенного заморожено на дате увольнения (`FR-EMP-004/8`): ограничение ДО
     # признака прогноза и предела горизонта - они считаются по дате, на которую дан ответ. Дата
     # увольнения позже бизнес-дня остаётся прогнозом и перестаёт им быть, когда наступит.
-    # ГРАНИЦА: событие с `entry_date` позже даты увольнения (например, корректировка с датой по
-    # умолчанию) в замороженное состояние не входит (раздел 13 п. 44).
+    # ГРАНИЦА: событие с `entry_date` позже даты увольнения в замороженное состояние не входит
+    # (раздел 13 п. 44). Через API такое событие больше не создать: корректировку с такой датой
+    # `adjust_balance` отклоняет (`FR-BAL-004/2`, п. 45), начисление и отметка не идут дальше
+    # даты увольнения. Остаются только записанные ДО этого решения и вставленные в обход
+    # сервиса. «Уволенный» здесь - сотрудник с `termination_date`, как у начисления: дату и
+    # статус «уволен» ставит одна операция, `deactivate_employee`, и расхождения через API нет
+    # (граница: между ними нет `CHECK`, прямая правка базы может его создать).
     termination = employee.termination_date
     capped = termination is not None and requested > termination
     on_date = termination if capped else requested
@@ -258,13 +263,18 @@ async def adjust_employee_balance(
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(_require_balance_editor),
 ) -> BalanceAdjustOut:
-    if await employee_service.get_employee(session, employee_id) is None:
+    employee = await employee_service.get_employee(session, employee_id)
+    if employee is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сотрудник не найден")
     if await session.get(LeaveType, payload.leave_type_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Вид отпуска не найден")
     zone = await business_zone(session)
     today = await business_today(session, zone=zone)
-    entry_date = payload.entry_date or today
+    # Дата по умолчанию (`FR-BAL-004/2`, п. 45): бизнес-день, а у сотрудника с датой увольнения,
+    # не позже бизнес-дня, - дата увольнения (позже неё `adjust_balance` отклонил бы).
+    termination = employee.termination_date
+    default_date = min(today, termination) if termination is not None else today
+    entry_date = payload.entry_date or default_date
     # Не в будущем: корректировка фиксирует уже случившееся. Проверка здесь, а не в схеме:
     # бизнес-день зависит от параметра в базе (`NFR-LOC-002`), а валидатор схемы синхронный и
     # сессии не имеет (T-M2-34, Ф-4). Префикс `entry_date:` - машиночитаемый (`CLAUDE.md`

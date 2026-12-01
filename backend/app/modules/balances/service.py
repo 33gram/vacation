@@ -341,7 +341,12 @@ async def adjust_balance(
 
     Причина обязательна, пустая строка и одни пробелы причиной не являются;
     записывается обрезанной. Автор обязателен. `quantity` — со знаком
-    (минус уменьшает остаток), ноль — не корректировка."""
+    (минус уменьшает остаток), ноль — не корректировка.
+
+    УВОЛЕННЫЙ (`FR-BAL-004/2`, раздел 13 п. 45, `T-M1-37`): у сотрудника с датой увольнения
+    корректировка с `entry_date` ПОЗЖЕ неё отклоняется (`entry_date:`), ничего не записано:
+    остаток уволенного читается замороженным на дате увольнения, и принятое, но невидимое
+    исправление было бы тихой потерей. Дата «не в будущем» проверяется слоем API (бизнес-день)."""
     stripped_reason = reason.strip()
     if not stripped_reason:
         raise BalanceEntryError("Укажите причину корректировки.")
@@ -360,6 +365,14 @@ async def adjust_balance(
         raise BalanceEntryError("Корректировка на ноль ничего не меняет.")
     if working_year_end <= working_year_start:
         raise BalanceEntryError("Конец рабочего года должен быть позже его начала.")
+    termination_date = await session.scalar(
+        select(Employee.termination_date).where(Employee.id == employee_id)
+    )
+    if termination_date is not None and entry_date > termination_date:
+        raise BalanceEntryError(
+            "entry_date: Дата корректировки не может быть позже даты увольнения "
+            f"({termination_date:%d.%m.%Y})."
+        )
     session.add(
         LeaveBalanceEntry(
             employee_id=employee_id,

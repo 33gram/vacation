@@ -15,7 +15,6 @@ from decimal import Decimal
 
 from sqlalchemy import select, text
 
-from app.models.employee import Employee
 from app.models.leave_balance_entry import (
     MANUAL_ADJUSTMENT,
     TERMINATION_CLOSEOUT,
@@ -313,32 +312,158 @@ async def test_the_mark_does_not_block_a_later_hire_date_correction(
     assert len(await _marks(db_session, employee_id)) == 1
 
 
+async def _adjust_via_api(api_client, employee_id: int, admin, leave_type_id: int, **extra):
+    return await api_client.post(
+        f"/api/employees/{employee_id}/balances/adjust",
+        json={"leave_type_id": leave_type_id, "quantity": "5", "reason": "Исправление"} | extra,
+        headers=bearer_header(admin),
+    )
+
+
+async def _dismissed_with_type(db_session, api_client, on: datetime.date = LEFT):
+    employee, admin = await _staff(db_session)
+    employee_id = employee.id
+    assert (await _deactivate(api_client, employee_id, admin, on)).status_code == 200
+    leave_type_id = _main(await _read(api_client, employee_id, admin, on))["leave_type_id"]
+    return employee_id, admin, leave_type_id
+
+
+async def test_fr_bal_004_2_a_correction_after_the_termination_date_is_refused_and_leaves_no_event(
+    db_session, api_client
+) -> None:
+    # FR-BAL-004/2 (раздел 13 п. 45): дата позже даты увольнения - 400 с префиксом поля, и до
+    # любой записи: журнал и остаток те же. Дата в пределах бизнес-дня, поэтому это именно новый
+    # отказ, а не «не в будущем».
+    employee_id, admin, leave_type_id = await _dismissed_with_type(db_session, api_client)
+    before = [(e.id, e.entry_type, e.quantity) for e in await _events(db_session, employee_id)]
+    frozen = _main(await _read(api_client, employee_id, admin))["total_balance"]
+    after_left = LEFT + datetime.timedelta(days=1)
+
+    response = await _adjust_via_api(
+        api_client, employee_id, admin, leave_type_id, entry_date=after_left.isoformat()
+    )
+
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail.startswith("entry_date: ")
+    assert f"{LEFT:%d.%m.%Y}" in detail
+    after = [(e.id, e.entry_type, e.quantity) for e in await _events(db_session, employee_id)]
+    assert after == before
+    assert _main(await _read(api_client, employee_id, admin))["total_balance"] == frozen
+
+
+async def test_fr_bal_004_2_the_termination_date_itself_and_earlier_are_accepted_and_visible(
+    db_session, api_client
+) -> None:
+    # FR-BAL-004/2: граница включена; раньше - тоже можно. Обе корректировки входят в остаток
+    # на дату увольнения (в отличие от события позже неё).
+    employee_id, admin, leave_type_id = await _dismissed_with_type(db_session, api_client)
+    frozen = Decimal(_main(await _read(api_client, employee_id, admin))["total_balance"])
+
+    exact = await _adjust_via_api(
+        api_client, employee_id, admin, leave_type_id, entry_date=LEFT.isoformat()
+    )
+    earlier = await _adjust_via_api(
+        api_client,
+        employee_id,
+        admin,
+        leave_type_id,
+        entry_date=(LEFT - datetime.timedelta(days=5)).isoformat(),
+    )
+
+    assert (exact.status_code, earlier.status_code) == (200, 200)
+    now = Decimal(_main(await _read(api_client, employee_id, admin))["total_balance"])
+    assert now == frozen + 10
+
+
+async def test_fr_bal_004_2_the_default_date_of_a_dismissed_employee_is_the_termination_date(
+    db_session, api_client
+) -> None:
+    # FR-BAL-004/2: дата не указана - у уволенного это дата увольнения, и корректировка видна в
+    # замороженном остатке (с бизнес-днём по умолчанию её бы отклонили).
+    employee_id, admin, leave_type_id = await _dismissed_with_type(db_session, api_client)
+    frozen = Decimal(_main(await _read(api_client, employee_id, admin))["total_balance"])
+
+    response = await _adjust_via_api(api_client, employee_id, admin, leave_type_id)
+
+    assert response.status_code == 200
+    adjustment = [
+        e for e in await _events(db_session, employee_id) if e.entry_type == MANUAL_ADJUSTMENT
+    ]
+    assert [e.entry_date for e in adjustment] == [LEFT]
+    now = Decimal(_main(await _read(api_client, employee_id, admin))["total_balance"])
+    assert now == frozen + 5
+
+
+async def test_fr_bal_004_2_an_active_employee_and_a_future_termination_date_keep_today(
+    db_session, api_client
+) -> None:
+    # FR-BAL-004/2: работающего правило не касается; дата увольнения в будущем даёт умолчание
+    # бизнес-день (дата увольнения была бы «в будущем»).
+    employee, admin = await _staff(db_session)
+    leave_type_id = _main(await _read(api_client, employee.id, admin))["leave_type_id"]
+    active = await _adjust_via_api(api_client, employee.id, admin, leave_type_id)
+    assert active.status_code == 200
+
+    leaving, other_admin = await _staff(db_session)
+    await _deactivate(api_client, leaving.id, other_admin, TODAY + datetime.timedelta(days=90))
+    future = await _adjust_via_api(api_client, leaving.id, other_admin, leave_type_id)
+    assert future.status_code == 200
+
+    for employee_id in (employee.id, leaving.id):
+        dates = [
+            e.entry_date
+            for e in await _events(db_session, employee_id)
+            if e.entry_type == MANUAL_ADJUSTMENT
+        ]
+        assert dates == [TODAY]
+
+
 async def test_known_boundary_an_event_after_the_termination_date_is_not_in_the_frozen_state(
     db_session, api_client
 ) -> None:
-    # ГРАНИЦА (раздел 13 п. 44), закреплена измерением: корректировка с датой позже увольнения
-    # (по умолчанию - бизнес-день) пишется, но в замороженное состояние не входит; датированная
-    # датой увольнения - входит.
+    # ГРАНИЦА (раздел 13 п. 44), закреплена измерением: через API событие позже даты увольнения
+    # больше не создать (`FR-BAL-004/2`), но записанное ДО этого решения или прямой вставкой в
+    # журнале остаётся и в замороженное состояние не входит.
     employee, admin = await _staff(db_session)
     employee_id = employee.id
     await _deactivate(api_client, employee_id, admin, LEFT)
     frozen = Decimal(_main(await _read(api_client, employee_id, admin))["total_balance"])
-    leave_type_id = _main(await _read(api_client, employee_id, admin))["leave_type_id"]
-    url = f"/api/employees/{employee_id}/balances/adjust"
-    body = {"leave_type_id": leave_type_id, "quantity": "5", "reason": "После увольнения"}
 
-    late = await api_client.post(url, json=body, headers=bearer_header(admin))
-    assert late.status_code == 200
+    await _adjust(db_session, employee, admin, "5", TODAY)  # прямая вставка, в обход сервиса
+
     assert Decimal(_main(await _read(api_client, employee_id, admin))["total_balance"]) == frozen
+    assert (await _events(db_session, employee_id))[-1].entry_date == TODAY
 
-    backdated = await api_client.post(
-        url, json=body | {"entry_date": LEFT.isoformat()}, headers=bearer_header(admin)
-    )
-    assert backdated.status_code == 200
-    after = Decimal(_main(await _read(api_client, employee_id, admin))["total_balance"])
-    assert after == frozen + 5
 
-    still = await db_session.scalar(
-        select(Employee.employment_status).where(Employee.id == employee_id)
-    )
-    assert still == "terminated"
+async def test_the_service_refuses_a_correction_after_the_termination_date_before_any_write(
+    db_session, api_client
+) -> None:
+    # FR-BAL-004/2 на уровне сервиса: отказ стоит ДО добавления события в сессию, поэтому
+    # повторный вызов с верной датой после отказа работает в той же сессии.
+    from app.modules.balances.service import BalanceEntryError, adjust_balance
+
+    employee_id, admin, leave_type_id = await _dismissed_with_type(db_session, api_client)
+    start, end = working_year_containing(HIRED, LEFT)
+    common = {
+        "employee_id": employee_id,
+        "leave_type_id": leave_type_id,
+        "working_year_start": start,
+        "working_year_end": end,
+        "quantity": Decimal(1),
+        "reason": "Тест",
+        "actor_account_id": admin.id,
+    }
+    count = len(await _events(db_session, employee_id))
+
+    try:
+        await adjust_balance(
+            db_session, **common, entry_date=LEFT + datetime.timedelta(days=1)
+        )
+    except BalanceEntryError as error:
+        assert str(error).startswith("entry_date: ")
+    else:
+        raise AssertionError("отказа нет")
+    assert len(await _events(db_session, employee_id)) == count
+    await adjust_balance(db_session, **common, entry_date=LEFT)
+    assert len(await _events(db_session, employee_id)) == count + 1

@@ -474,7 +474,7 @@ export interface components {
             reason: string;
             /**
              * Entry Date
-             * @description Дата, на которую действует корректировка; по умолчанию бизнес-день (NFR-LOC-002). Не может быть в будущем: корректировка фиксирует уже случившееся (отказ 400).
+             * @description Дата, на которую действует корректировка; по умолчанию бизнес-день (NFR-LOC-002), у сотрудника с датой увольнения, не позже бизнес-дня, - она. Не может быть в будущем и позже даты увольнения: корректировка фиксирует уже случившееся (отказ 400).
              */
             entry_date?: string | null;
         };
@@ -607,6 +607,14 @@ export interface components {
             today: string;
             /** Is Forecast */
             is_forecast: boolean;
+            /** Termination Date */
+            termination_date: string | null;
+            /** Capped At Termination */
+            capped_at_termination: boolean;
+            /** Has Termination Closeout */
+            has_termination_closeout: boolean;
+            /** Events After Termination */
+            events_after_termination: number;
             /** Balances */
             balances: components["schemas"]["LeaveTypeBalanceOut"][];
         };
@@ -656,6 +664,49 @@ export interface components {
              * Format: date
              */
             termination_date: string;
+        };
+        /**
+         * EmployeeDeactivateOut
+         * @description Ответ деактивации: карточка и предупреждение `FR-EMP-004/11` - сколько событий журнала
+         *     остатка (кроме автоматического начисления) датировано позже даты увольнения и в остаток на
+         *     неё не входит (`T-M1-37`, раздел 13 п. 46); 0 - таких нет. Деактивация проходит в любом
+         *     случае.
+         */
+        EmployeeDeactivateOut: {
+            /** Id */
+            id: number;
+            /** Full Name */
+            full_name: string;
+            /** Personnel Number */
+            personnel_number: string;
+            /** Department Id */
+            department_id: number | null;
+            /** Position */
+            position: string;
+            /**
+             * Hire Date
+             * Format: date
+             */
+            hire_date: string;
+            /** Manager Id */
+            manager_id: number | null;
+            /** Email */
+            email: string;
+            /** Work Schedule Type */
+            work_schedule_type: string;
+            /** Employment Status */
+            employment_status: string;
+            /** Termination Date */
+            termination_date: string | null;
+            /** Leave Category */
+            leave_category: string | null;
+            /**
+             * Auth Type
+             * @enum {string}
+             */
+            auth_type: "ldap" | "local";
+            /** Events After Termination */
+            events_after_termination: number;
         };
         /** EmployeeOut */
         EmployeeOut: {
@@ -1400,7 +1451,7 @@ export interface operations {
     get_employee_balances_api_employees__employee_id__balances_get: {
         parameters: {
             query?: {
-                /** @description Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ (FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи, заявки и запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. */
+                /** @description Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ (FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи, заявки и запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, capped_at_termination=true). */
                 as_of?: string | null;
             };
             header?: never;
@@ -2044,7 +2095,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["EmployeeOut"];
+                    "application/json": components["schemas"]["EmployeeDeactivateOut"];
                 };
             };
             /** @description Bad Request */

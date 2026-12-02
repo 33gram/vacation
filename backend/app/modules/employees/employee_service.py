@@ -25,7 +25,7 @@ from app.models.employee import Employee
 from app.modules.auth.password_policy import validate_password_strength
 from app.modules.auth.rbac import is_in_management_chain, list_subordinate_employee_ids
 from app.modules.auth.repository import get_account_by_employee_id
-from app.modules.balances.service import recalculate_balance
+from app.modules.balances.service import recalculate_balance, record_termination_closeout
 from app.modules.business_rules.business_day import business_today, business_zone
 from app.modules.business_rules.service import PASSWORD_MIN_LENGTH, get_int
 from app.modules.employees.unique_violations import (
@@ -376,6 +376,17 @@ async def update_employee(
     if account is None:
         raise ValueError(f"У сотрудника {employee_id} нет привязанной учётной записи")
 
+    # `FR-EMP-004/3`, второй путь к инварианту «дата увольнения не раньше даты приёма» (ревью
+    # PR #207): без этой проверки дата приёма уволенного сдвигалась позже даты увольнения, и
+    # компенсируемый остаток молча исчезал (рабочего года на дату увольнения нет). Стоит ДО любой
+    # записи (учётной записи, карточки) и до пересчёта остатка, поэтому откатывать нечего.
+    # Префикс `hire_date:` машиночитаемый (`CLAUDE.md` «Соглашения»).
+    if employee.termination_date is not None and payload.hire_date > employee.termination_date:
+        raise ValueError(
+            "hire_date: Дата приёма не может быть позже даты увольнения "
+            f"({employee.termination_date.strftime('%d.%m.%Y')})."
+        )
+
     await _require_department_reference(session, payload.department_id)
     if payload.manager_id is not None:
         if payload.manager_id == employee.id:
@@ -512,10 +523,15 @@ async def _require_no_active_dependents(session: AsyncSession, employee: Employe
 
 
 async def deactivate_employee(
-    session: AsyncSession, employee_id: int, payload: EmployeeDeactivate
+    session: AsyncSession,
+    employee_id: int,
+    payload: EmployeeDeactivate,
+    *,
+    actor_account_id: int,
 ) -> Employee:
-    """T-M1-12, FR-EMP-004 (без фиксации остатка — `T-M1-37`). Критерий
-    отказа при активных зависимостях — `_require_no_active_dependents`."""
+    """T-M1-12, `FR-EMP-004`. Критерий отказа при активных зависимостях —
+    `_require_no_active_dependents`. В той же транзакции пишется отметка фиксации остатка
+    (`FR-EMP-004/5`, `T-M1-37`) от имени `actor_account_id`."""
     employee = await session.get(Employee, employee_id)
     if employee is None:
         raise EmployeeNotFoundError(f"Сотрудник {employee_id} не найден")
@@ -529,10 +545,9 @@ async def deactivate_employee(
     # FR-EMP-004/3: раньше даты приёма - отказ; позже бизнес-дня и давняя дата после
     # приёма допустимы (решение заказчика, `requirements.md` раздел 13 п. 42). Проверка здесь,
     # а не в схеме: даты приёма в теле запроса нет, она у карточки. Стоит ДО любой записи
-    # карточки и учётной записи, поэтому откатывать нечего; журнал остатка эта операция сегодня
-    # не пишет вовсе (`T-M1-37` не сделана), и когда начнёт, запись обязана идти после этой
-    # проверки - иначе отказ оставит событие (тест `..._leaves_no_trace` засеивает события и
-    # краснеет на такой записи). Префикс `termination_date:` - машиночитаемый (`CLAUDE.md`
+    # карточки, учётной записи и журнала остатка, поэтому откатывать нечего: отметка фиксации
+    # пишется ниже, после всех отказов (тест `..._leaves_no_trace` засеивает события и краснеет
+    # на записи при отказе). Префикс `termination_date:` - машиночитаемый (`CLAUDE.md`
     # «Соглашения»), его снимает интерфейс (`FIELD_ERROR_PREFIXES`).
     if payload.termination_date < employee.hire_date:
         raise ValueError(
@@ -551,6 +566,11 @@ async def deactivate_employee(
     # BEFORE the dependents check, serializes the two: whichever commits
     # first is seen by the other.
     await lock_management_chain(session)
+    # Статус перечитывается ПОД замком: две параллельные деактивации обе проходят проверку выше
+    # по своему снимку, и без этого вторая записала бы вторую отметку фиксации (`T-M1-37`).
+    await session.refresh(employee)
+    if employee.employment_status == "terminated":
+        raise ValueError(f"Сотрудник {employee_id} уже уволен")
     await _require_no_active_dependents(session, employee)
 
     employee.employment_status = "terminated"
@@ -561,6 +581,12 @@ async def deactivate_employee(
     # `employees.employment_status` явно, а не по выводу из него на
     # каждой проверке.
     account.is_active = False
+    await record_termination_closeout(
+        session,
+        employee_id=employee.id,
+        termination_date=payload.termination_date,
+        actor_account_id=actor_account_id,
+    )
 
     await session.commit()
     await session.refresh(employee)

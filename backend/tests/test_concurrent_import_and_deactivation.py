@@ -19,7 +19,7 @@ import asyncio
 import datetime
 import uuid
 
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token
@@ -93,6 +93,12 @@ async def _cleanup(marker: str, department_id: int) -> None:
             )
         ).all()
         ids = [row.id for row in rows]
+        # Деактивация пишет отметку фиксации (`T-M1-37`): события удаляются первыми.
+        for employee_id in ids:
+            await session.execute(
+                text("DELETE FROM leave_balance_entries WHERE employee_id = :id"),
+                {"id": employee_id},
+            )
         await session.execute(Account.__table__.delete().where(Account.employee_id.in_(ids)))
         await session.execute(Employee.__table__.delete().where(Employee.id.in_(ids)))
         await session.execute(Department.__table__.delete().where(Department.id == department_id))

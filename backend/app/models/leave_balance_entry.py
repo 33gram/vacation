@@ -33,7 +33,9 @@ LEAVE_BALANCE_ENTRY_TYPES = (
 # CHECK по типу события (иначе ошибка знака — тихая ошибка остатка).
 POSITIVE_ENTRY_TYPES = (ACCRUAL, USAGE_REVERSAL, INITIAL_IMPORT)
 NEGATIVE_ENTRY_TYPES = (USAGE,)
-NONZERO_ENTRY_TYPES = (MANUAL_ADJUSTMENT, RECALCULATION, TERMINATION_CLOSEOUT)
+NONZERO_ENTRY_TYPES = (MANUAL_ADJUSTMENT, RECALCULATION)
+# Отметки факта, остатка не меняющие (`FR-EMP-004/6`, решение заказчика `T-M1-37`, `0012`).
+ZERO_ENTRY_TYPES = (TERMINATION_CLOSEOUT,)
 # FR-BAL-003/004: причина именно у этих событий.
 REASON_REQUIRED_ENTRY_TYPES = (MANUAL_ADJUSTMENT, RECALCULATION)
 # Автор ОБЯЗАТЕЛЕН у этих четырёх типов; у остальных трёх (`accrual`, `usage`,
@@ -86,6 +88,10 @@ class LeaveBalanceEntry(Base):
         CheckConstraint(
             f"entry_type NOT IN ({_type_list(NONZERO_ENTRY_TYPES)}) OR quantity <> 0",
             name="ck_leave_balance_entries_nonzero_types",
+        ),
+        CheckConstraint(
+            f"entry_type NOT IN ({_type_list(ZERO_ENTRY_TYPES)}) OR quantity = 0",
+            name="ck_leave_balance_entries_zero_types",
         ),
         CheckConstraint(
             f"entry_type NOT IN ({_type_list(REASON_REQUIRED_ENTRY_TYPES)}) "

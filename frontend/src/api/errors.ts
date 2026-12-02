@@ -52,6 +52,7 @@ export const FIELD_ERROR_PREFIXES = [
   "entry_date",
   "as_of",
   "termination_date",
+  "hire_date",
 ] as const;
 
 /** ЕДИНСТВЕННЫЙ разбор префиксов полей (`T-M2-27`). Текст — один или несколько отказов вида

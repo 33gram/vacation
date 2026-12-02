@@ -91,7 +91,7 @@ async def test_balance_is_the_sum_of_signed_events_of_different_types(db_session
 
 
 # Сценарий суммы: по одному событию КАЖДОГО типа модели. Знак - в самом
-# количестве, итог посчитан здесь явно: 28 - 5 + 2 - 1.5 + 3 + 10 - 4.
+# количестве, итог посчитан здесь явно: 28 - 5 + 2 - 1.5 + 3 + 10 + 0.
 _ALL_TYPES_SCENARIO = [
     ("accrual", "28.00"),
     ("usage", "-5.00"),
@@ -99,9 +99,9 @@ _ALL_TYPES_SCENARIO = [
     ("manual_adjustment", "-1.50"),
     ("recalculation", "3.00"),
     ("initial_import", "10.00"),
-    ("termination_closeout", "-4.00"),
+    ("termination_closeout", "0.00"),
 ]
-_ALL_TYPES_EXPECTED = Decimal("32.50")
+_ALL_TYPES_EXPECTED = Decimal("36.50")
 
 
 def test_the_sum_scenario_covers_every_entry_type_of_the_model() -> None:

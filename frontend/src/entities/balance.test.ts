@@ -6,6 +6,7 @@ import {
   entryTypeLabel,
   formatAmount,
   formatQuantity,
+  lateEventsWarning,
   historyRows,
   unitLabel,
 } from "./balance";
@@ -109,5 +110,27 @@ describe("history rows (T-M2-30, ui.md §6)", () => {
 
     expect(rows.map((row) => row.quantity).sort()).toEqual(["18.67", "27.96"]);
     expect(rows.every((row) => row.folded && row.id === null && row.actor_name === null)).toBe(true);
+  });
+});
+
+describe("late events warning (FR-EMP-004/11)", () => {
+  it.each([
+    [1, "1 событие журнала (не считая автоматического начисления) с датой позже даты увольнения не входит в остаток на дату увольнения"],
+    [2, "2 события журнала (не считая автоматического начисления) с датой позже даты увольнения не входят в остаток на дату увольнения"],
+    [5, "5 событий журнала (не считая автоматического начисления) с датой позже даты увольнения не входят в остаток на дату увольнения"],
+    [11, "11 событий журнала (не считая автоматического начисления) с датой позже даты увольнения не входят в остаток на дату увольнения"],
+    [12, "12 событий журнала (не считая автоматического начисления) с датой позже даты увольнения не входят в остаток на дату увольнения"],
+    [21, "21 событие журнала (не считая автоматического начисления) с датой позже даты увольнения не входит в остаток на дату увольнения"],
+    [22, "22 события журнала (не считая автоматического начисления) с датой позже даты увольнения не входят в остаток на дату увольнения"],
+  ])("names %i events with the right word forms", (count, expected) => {
+    expect(lateEventsWarning(count)).toBe(expected);
+  });
+
+  it("gives no warning for zero or a missing number, and never calls the balance fixed", () => {
+    expect(lateEventsWarning(0)).toBeNull();
+    expect(lateEventsWarning(undefined)).toBeNull();
+    expect(lateEventsWarning(3)).not.toMatch(/зафиксирован/);
+    // строка не обещает больше, чем считает сервер: исключение названо в самом тексте
+    expect(lateEventsWarning(3)).toMatch(/не считая автоматического начисления/);
   });
 });

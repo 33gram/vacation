@@ -630,3 +630,288 @@ describe("the default termination date is the server's business day (T-M2-38)", 
     expect(sent).toEqual(["2026-11-15"]);
   });
 });
+
+describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", () => {
+  const TERMINATED = {
+    ...EMPLOYEE,
+    employment_status: "terminated",
+    termination_date: "2026-06-15",
+  };
+
+  function balances(overrides: Record<string, unknown> = {}, total = "12.50") {
+    return {
+      employee_id: 2,
+      as_of: "2026-06-15",
+      today: "2026-07-01",
+      is_forecast: false,
+      termination_date: "2026-06-15",
+      capped_at_termination: false,
+      has_termination_closeout: true,
+      events_after_termination: 0,
+      balances: [
+        {
+          leave_type_id: 1,
+          code: "annual_paid",
+          name: "Ежегодный оплачиваемый",
+          unit: "calendar_days",
+          working_year_start: "2026-03-10",
+          working_year_end: "2027-03-10",
+          balance: "4.00",
+          total_balance: total,
+          forecast_accrual: null,
+          history: [
+            {
+              id: 11,
+              entry_type: "termination_closeout",
+              quantity: "0.00",
+              entry_date: "2026-06-15",
+              working_year_start: "2026-03-10",
+              working_year_end: "2027-03-10",
+              reason: "Фиксация остатка на дату увольнения 15.06.2026",
+              actor_name: "Сидорова А. А.",
+            },
+          ],
+          accrual_years: [],
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  function mockCard(response: { status: number; body: unknown }, employee: unknown = TERMINATED) {
+    const requested: string[] = [];
+    setAccessToken("token");
+    setFetchHandler((method, pathname, _init, search) => {
+      if (method === "GET" && pathname === "/api/auth/me") {
+        return { status: 200, body: meResponse({ role: "hr_admin", must_change_password: false }) };
+      }
+      if (method === "GET" && pathname === "/api/departments") {
+        return { status: 200, body: DEPARTMENTS };
+      }
+      if (method === "GET" && pathname === "/api/employees") {
+        return { status: 200, body: [MANAGER, employee] };
+      }
+      if (method === "GET" && pathname === "/api/employees/2") {
+        return { status: 200, body: employee };
+      }
+      if (method === "GET" && pathname === "/api/employees/2/balances") {
+        requested.push(search.toString());
+        return response;
+      }
+      return null;
+    });
+    return requested;
+  }
+
+  async function block() {
+    return within(await screen.findByRole("region", { name: "Остаток отпуска на дату увольнения" }));
+  }
+
+  it("shows the balance by type and the closeout mark with its date and author, not a fixed number", async () => {
+    const requested = mockCard({ status: 200, body: balances() });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(
+      await section.findByText("Отметка о фиксации: дата увольнения 15.06.2026, автор Сидорова А. А."),
+    ).toBeInTheDocument();
+    // Число не названо зафиксированным: оно вычисляется при чтении и может измениться.
+    expect(section.getByText(/вычисляется при чтении журнала и может измениться/)).toBeInTheDocument();
+    expect(section.queryByText(/^Зафиксировано/)).not.toBeInTheDocument();
+    expect(section.getByText("Ежегодный оплачиваемый")).toBeInTheDocument();
+    expect(section.getByText("12,5 кал. дн.")).toBeInTheDocument();
+    expect(section.getByText("4 кал. дн.")).toBeInTheDocument();
+    expect(section.getByText("За рабочий год 10.03.2026 — 10.03.2027")).toBeInTheDocument();
+    expect(section.queryByText(/использованный авансом/)).not.toBeInTheDocument();
+    expect(section.queryByRole("button")).not.toBeInTheDocument(); // только чтение
+    expect(requested).toEqual(["as_of=2026-06-15"]);
+  });
+
+  it("says that a negative balance is withheld outside the system", async () => {
+    mockCard({ status: 200, body: balances({}, "-3.00") });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(await section.findByText("-3 кал. дн.")).toBeInTheDocument();
+    expect(section.getByText(/вне Системы \(ст\. 137 ТК РФ\)/)).toBeInTheDocument();
+  });
+
+  it("calls a future date a forecast and not recorded, even with the mark", async () => {
+    const body = balances({ is_forecast: true });
+    body.balances = [{ ...body.balances[0]!, forecast_accrual: "7.00" }] as never;
+    mockCard({ status: 200, body });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(
+      await section.findByText("Дата увольнения ещё не наступила: остаток расчётный"),
+    ).toBeInTheDocument();
+    expect(section.getByText("12,5 кал. дн. (прогноз)")).toBeInTheDocument();
+    expect(section.queryByText(/Отметка о фиксации:/)).not.toBeInTheDocument();
+  });
+
+  it("does not call the balance recorded without the closeout mark", async () => {
+    mockCard({ status: 200, body: balances({ has_termination_closeout: false }) });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(await section.findByText("Отметки о фиксации в журнале нет")).toBeInTheDocument();
+    expect(section.queryByText(/Отметка о фиксации:/)).not.toBeInTheDocument();
+  });
+
+  it("shows the server's refusal when the date is beyond the forecast horizon", async () => {
+    mockCard({
+      status: 400,
+      body: { detail: "as_of: Прогноз считается не дальше чем на 5 лет вперёд." },
+    });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(
+      await section.findByText("Прогноз считается не дальше чем на 5 лет вперёд."),
+    ).toBeInTheDocument();
+  });
+
+  it("names the events dated after the termination date that are not in the balance", async () => {
+    mockCard({ status: 200, body: balances({ events_after_termination: 2 }) });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(
+      await section.findByText(
+        "2 события журнала (не считая автоматического начисления) с датой позже даты увольнения не входят в остаток на дату увольнения",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("draws no late-events line when there are none", async () => {
+    mockCard({ status: 200, body: balances() });
+    renderApp("/employees/2");
+    const section = await block();
+
+    await section.findByText(/Отметка о фиксации:/);
+    expect(section.queryByText(/с датой позже даты увольнения/)).not.toBeInTheDocument();
+  });
+
+  it("is not drawn for an active employee, and the balance is not requested", async () => {
+    const requested = mockCard({ status: 200, body: balances() }, EMPLOYEE);
+    renderApp("/employees/2");
+    await screen.findByRole("heading", { name: "Петров Пётр Петрович" });
+
+    expect(
+      screen.queryByRole("region", { name: "Остаток отпуска на дату увольнения" }),
+    ).not.toBeInTheDocument();
+    expect(requested).toEqual([]);
+  });
+});
+
+describe("a hire date after the termination date (FR-EMP-004/3, PR #207 review)", () => {
+  it("shows the server's refusal under the hire date field without the machine-readable prefix", async () => {
+    const terminated = {
+      ...EMPLOYEE,
+      employment_status: "terminated",
+      termination_date: "2026-06-15",
+    };
+    setAccessToken("token");
+    setFetchHandler((method, pathname) => {
+      if (method === "GET" && pathname === "/api/auth/me") {
+        return { status: 200, body: meResponse({ role: "hr_admin", must_change_password: false }) };
+      }
+      if (method === "GET" && pathname === "/api/departments") {
+        return { status: 200, body: DEPARTMENTS };
+      }
+      if (method === "GET" && pathname === "/api/employees") {
+        return { status: 200, body: [MANAGER, terminated] };
+      }
+      if (method === "GET" && pathname === "/api/employees/2") {
+        return { status: 200, body: terminated };
+      }
+      if (method === "GET" && pathname === "/api/employees/2/balances") {
+        return { status: 400, body: { detail: "as_of: нет данных" } };
+      }
+      if (method === "PUT" && pathname === "/api/employees/2") {
+        return {
+          status: 400,
+          body: { detail: "hire_date: Дата приёма не может быть позже даты увольнения (15.06.2026)." },
+        };
+      }
+      return null;
+    });
+
+    renderApp("/employees/2");
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Петров Пётр Петрович" });
+    await user.click(screen.getByRole("button", { name: "Редактировать" }));
+    await user.click(await screen.findByRole("button", { name: "Сохранить" }));
+
+    expect(
+      await screen.findByText("Дата приёма не может быть позже даты увольнения (15.06.2026)."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/hire_date:/)).not.toBeInTheDocument();
+  });
+});
+
+describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
+  function mockDeactivation(late: number) {
+    setAccessToken("token");
+    setFetchHandler((method, pathname, init) => {
+      if (method === "GET" && pathname === "/api/auth/me") {
+        return { status: 200, body: meResponse({ role: "hr_admin", must_change_password: false }) };
+      }
+      if (method === "GET" && pathname === "/api/departments") {
+        return { status: 200, body: DEPARTMENTS };
+      }
+      if (method === "GET" && pathname === "/api/employees") {
+        return { status: 200, body: [MANAGER, EMPLOYEE] };
+      }
+      if (method === "GET" && pathname === "/api/employees/2") {
+        return { status: 200, body: EMPLOYEE };
+      }
+      if (method === "GET" && pathname === "/api/employees/2/balances") {
+        return { status: 400, body: { detail: "as_of: нет данных" } };
+      }
+      if (method === "POST" && pathname === "/api/employees/2/deactivate") {
+        const body = JSON.parse(init.body as string) as { termination_date: string };
+        return {
+          status: 200,
+          body: {
+            ...EMPLOYEE,
+            employment_status: "terminated",
+            termination_date: body.termination_date,
+            events_after_termination: late,
+          },
+        };
+      }
+      return null;
+    });
+  }
+
+  async function deactivate() {
+    renderApp("/employees/2");
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Петров Пётр Петрович" });
+    await user.click(screen.getByRole("button", { name: "Деактивировать" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Деактивировать" }));
+    await screen.findByText("Уволен", { exact: false });
+  }
+
+  it("leaves a closable strip over the card with the number from the answer, and the card is terminated", async () => {
+    mockDeactivation(1);
+    await deactivate();
+
+    expect(
+      await screen.findByText(
+        "1 событие журнала (не считая автоматического начисления) с датой позже даты увольнения не входит в остаток на дату увольнения",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Сотрудник деактивирован/)).toBeInTheDocument();
+  });
+
+  it("shows no strip when the answer says there are no such events", async () => {
+    mockDeactivation(0);
+    await deactivate();
+
+    expect(screen.queryByText(/с датой позже даты увольнения/)).not.toBeInTheDocument();
+  });
+});

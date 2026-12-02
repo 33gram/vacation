@@ -12,6 +12,16 @@ function isNegative(value: string): boolean {
   return value.startsWith("-") && formatQuantity(value) !== "0";
 }
 
+function closeoutMark(balances: readonly LeaveTypeBalance[]) {
+  for (const balance of balances) {
+    const entry = balance.history.find((item) => item.entry_type === "termination_closeout");
+    if (entry) {
+      return { author: entry.actor_name };
+    }
+  }
+  return null;
+}
+
 function columns(yearRange: string): ColumnsType<LeaveTypeBalance> {
   const amount = (value: string, row: LeaveTypeBalance) =>
     // `forecast_accrual` не `null` - числа вида расчётные (`T-M2-33`), это названо у числа.
@@ -27,8 +37,12 @@ function columns(yearRange: string): ColumnsType<LeaveTypeBalance> {
  * связанный блок «Карточки записи». Дата запроса - дата увольнения; что дата позже неё не
  * читается, держит и сервер (`FR-EMP-004/8`). Прогноз это или записанное, и есть ли отметка
  * фиксации, РЕШАЕТ СЕРВЕР (`is_forecast`, `has_termination_closeout`): клиент дат не сравнивает.
- * «Зафиксированным» остаток называется только при отметке И не прогнозе. Этот `GET` пишет в
- * журнал ленивое начисление (до даты увольнения), как и в «Мой отпуск». */
+ * Число здесь - ОСТАТОК НА ДАТУ УВОЛЬНЕНИЯ, он выводится при чтении журнала и НЕ неизменен
+ * (меняется при исправлении даты приёма и при корректировке с датой не позже увольнения), поэтому
+ * подпись называет не число «зафиксированным», а ОТМЕТКУ о фиксации: дату и автора (ревью PR #207,
+ * находка 1). Автор - из истории основного вида в ответе (событие `termination_closeout`); нет в
+ * ответе - отметка без автора. Этот `GET` пишет в журнал ленивое начисление (до даты увольнения),
+ * как и в «Мой отпуск». */
 export function TerminatedBalanceBlock({
   employeeId,
   terminationDate,
@@ -86,7 +100,14 @@ export function TerminatedBalanceBlock({
             description="Учтено только начисление по действующим правилам; расчётные числа в журнал не записаны."
           />
         ) : data.has_termination_closeout === true ? (
-          <Alert type="info" showIcon message={`Зафиксировано на дату увольнения ${date}`} />
+          <Alert
+            type="info"
+            showIcon
+            message={`Отметка о фиксации: дата увольнения ${date}${
+              closeoutMark(balances)?.author ? `, автор ${closeoutMark(balances)?.author}` : ""
+            }`}
+            description="Число ниже вычисляется при чтении журнала и может измениться при исправлениях (дата приёма, корректировка с датой не позже увольнения)."
+          />
         ) : (
           <Alert type="info" showIcon message="Отметки о фиксации в журнале нет" />
         )}

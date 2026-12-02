@@ -376,6 +376,17 @@ async def update_employee(
     if account is None:
         raise ValueError(f"У сотрудника {employee_id} нет привязанной учётной записи")
 
+    # `FR-EMP-004/3`, второй путь к инварианту «дата увольнения не раньше даты приёма» (ревью
+    # PR #207): без этой проверки дата приёма уволенного сдвигалась позже даты увольнения, и
+    # компенсируемый остаток молча исчезал (рабочего года на дату увольнения нет). Стоит ДО любой
+    # записи (учётной записи, карточки) и до пересчёта остатка, поэтому откатывать нечего.
+    # Префикс `hire_date:` машиночитаемый (`CLAUDE.md` «Соглашения»).
+    if employee.termination_date is not None and payload.hire_date > employee.termination_date:
+        raise ValueError(
+            "hire_date: Дата приёма не может быть позже даты увольнения "
+            f"({employee.termination_date.strftime('%d.%m.%Y')})."
+        )
+
     await _require_department_reference(session, payload.department_id)
     if payload.manager_id is not None:
         if payload.manager_id == employee.id:

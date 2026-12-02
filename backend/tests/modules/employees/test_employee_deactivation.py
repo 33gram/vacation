@@ -420,3 +420,60 @@ async def test_long_past_termination_date_after_hire_is_accepted(db_session, api
 
     assert response.status_code == 200
     assert response.json()["termination_date"] == "2015-05-05"
+
+
+async def test_fr_emp_004_5_a_refusal_for_active_direct_reports_leaves_no_closeout_mark(
+    db_session, api_client
+) -> None:
+    """`FR-EMP-004/5` (PR #207 review, находка 5): отметка фиксации пишется ПОСЛЕ всех отказов,
+    в том числе после отказа по активным подчинённым (`_require_no_active_dependents`). События
+    засеяны до отказа, поэтому «журнал не тронут» не сводится к нулю."""
+    manager = await make_employee(db_session, email="deact-mark-manager@company.local")
+    await make_account(db_session, employee_id=manager.id, role="employee", auth_type="ldap")
+    subordinate = await make_employee(
+        db_session, email="deact-mark-sub@company.local", manager_id=manager.id
+    )
+    await make_account(db_session, employee_id=subordinate.id, role="employee", auth_type="ldap")
+    admin = await _make_admin(db_session)
+    manager_id = manager.id
+    await _seed_balance_events(db_session, manager_id)
+    before = await _balance_entries(db_session, manager_id)
+    assert len(before) == 2
+
+    response = await api_client.post(
+        f"/api/employees/{manager_id}/deactivate",
+        json={"termination_date": "2026-09-19"},
+        headers=bearer_header(admin),
+    )
+
+    assert response.status_code == 400
+    assert "manager_id" in response.json()["detail"]
+    assert await _balance_entries(db_session, manager_id) == before
+    assert all(entry_type != "termination_closeout" for _, entry_type, _ in before)
+
+
+async def test_fr_emp_004_5_a_refusal_for_a_department_head_leaves_no_closeout_mark(
+    db_session, api_client
+) -> None:
+    """`FR-EMP-004/5`: то же для второго отказа той же проверки - руководитель подразделения."""
+    department = await make_department(db_session)
+    head = await make_employee(
+        db_session, email="deact-mark-head@company.local", department_id=department.id
+    )
+    await make_account(db_session, employee_id=head.id, role="employee", auth_type="ldap")
+    department.head_employee_id = head.id
+    await db_session.flush()
+    admin = await _make_admin(db_session)
+    head_id = head.id
+    await _seed_balance_events(db_session, head_id)
+    before = await _balance_entries(db_session, head_id)
+
+    response = await api_client.post(
+        f"/api/employees/{head_id}/deactivate",
+        json={"termination_date": "2026-09-19"},
+        headers=bearer_header(admin),
+    )
+
+    assert response.status_code == 400
+    assert "head_employee_id" in response.json()["detail"]
+    assert await _balance_entries(db_session, head_id) == before

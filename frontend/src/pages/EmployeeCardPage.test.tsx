@@ -658,7 +658,18 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
           balance: "4.00",
           total_balance: total,
           forecast_accrual: null,
-          history: [],
+          history: [
+            {
+              id: 11,
+              entry_type: "termination_closeout",
+              quantity: "0.00",
+              entry_date: "2026-06-15",
+              working_year_start: "2026-03-10",
+              working_year_end: "2027-03-10",
+              reason: "Фиксация остатка на дату увольнения 15.06.2026",
+              actor_name: "Сидорова А. А.",
+            },
+          ],
           accrual_years: [],
         },
       ],
@@ -695,12 +706,17 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
     return within(await screen.findByRole("region", { name: "Остаток отпуска на дату увольнения" }));
   }
 
-  it("shows the balance by type, marked as recorded at the termination date", async () => {
+  it("shows the balance by type and the closeout mark with its date and author, not a fixed number", async () => {
     const requested = mockCard({ status: 200, body: balances() });
     renderApp("/employees/2");
     const section = await block();
 
-    expect(await section.findByText("Зафиксировано на дату увольнения 15.06.2026")).toBeInTheDocument();
+    expect(
+      await section.findByText("Отметка о фиксации: дата увольнения 15.06.2026, автор Сидорова А. А."),
+    ).toBeInTheDocument();
+    // Число не названо зафиксированным: оно вычисляется при чтении и может измениться.
+    expect(section.getByText(/вычисляется при чтении журнала и может измениться/)).toBeInTheDocument();
+    expect(section.queryByText(/^Зафиксировано/)).not.toBeInTheDocument();
     expect(section.getByText("Ежегодный оплачиваемый")).toBeInTheDocument();
     expect(section.getByText("12,5 кал. дн.")).toBeInTheDocument();
     expect(section.getByText("4 кал. дн.")).toBeInTheDocument();
@@ -730,7 +746,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
       await section.findByText("Дата увольнения ещё не наступила: остаток расчётный"),
     ).toBeInTheDocument();
     expect(section.getByText("12,5 кал. дн. (прогноз)")).toBeInTheDocument();
-    expect(section.queryByText(/Зафиксировано/)).not.toBeInTheDocument();
+    expect(section.queryByText(/Отметка о фиксации:/)).not.toBeInTheDocument();
   });
 
   it("does not call the balance recorded without the closeout mark", async () => {
@@ -739,7 +755,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
     const section = await block();
 
     expect(await section.findByText("Отметки о фиксации в журнале нет")).toBeInTheDocument();
-    expect(section.queryByText(/Зафиксировано/)).not.toBeInTheDocument();
+    expect(section.queryByText(/Отметка о фиксации:/)).not.toBeInTheDocument();
   });
 
   it("shows the server's refusal when the date is beyond the forecast horizon", async () => {
@@ -764,5 +780,51 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
       screen.queryByRole("region", { name: "Остаток отпуска на дату увольнения" }),
     ).not.toBeInTheDocument();
     expect(requested).toEqual([]);
+  });
+});
+
+describe("a hire date after the termination date (FR-EMP-004/3, PR #207 review)", () => {
+  it("shows the server's refusal under the hire date field without the machine-readable prefix", async () => {
+    const terminated = {
+      ...EMPLOYEE,
+      employment_status: "terminated",
+      termination_date: "2026-06-15",
+    };
+    setAccessToken("token");
+    setFetchHandler((method, pathname) => {
+      if (method === "GET" && pathname === "/api/auth/me") {
+        return { status: 200, body: meResponse({ role: "hr_admin", must_change_password: false }) };
+      }
+      if (method === "GET" && pathname === "/api/departments") {
+        return { status: 200, body: DEPARTMENTS };
+      }
+      if (method === "GET" && pathname === "/api/employees") {
+        return { status: 200, body: [MANAGER, terminated] };
+      }
+      if (method === "GET" && pathname === "/api/employees/2") {
+        return { status: 200, body: terminated };
+      }
+      if (method === "GET" && pathname === "/api/employees/2/balances") {
+        return { status: 400, body: { detail: "as_of: нет данных" } };
+      }
+      if (method === "PUT" && pathname === "/api/employees/2") {
+        return {
+          status: 400,
+          body: { detail: "hire_date: Дата приёма не может быть позже даты увольнения (15.06.2026)." },
+        };
+      }
+      return null;
+    });
+
+    renderApp("/employees/2");
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Петров Пётр Петрович" });
+    await user.click(screen.getByRole("button", { name: "Редактировать" }));
+    await user.click(await screen.findByRole("button", { name: "Сохранить" }));
+
+    expect(
+      await screen.findByText("Дата приёма не может быть позже даты увольнения (15.06.2026)."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/hire_date:/)).not.toBeInTheDocument();
   });
 });

@@ -93,13 +93,18 @@ async def test_fr_bal_002_opening_my_balance_gives_the_main_type_with_its_histor
     assert response.status_code == 200
     body = response.json()
     by_code = {item["code"]: item for item in body["balances"]}
-    # Набор видов (T-M2-20, требования v1.26): активные виды с признаком «по виду ведётся
-    # остаток» (основной и отгул) + виды с событиями. Без признака (sick, study,
-    # business_trip, unpaid, maternity_childcare) и неактивный additional_paid не показываются.
-    assert set(by_code) == {"annual_paid", "time_off"}
+    # Набор видов (T-M2-20, требования v1.26; T-M3-31, v1.46): активные виды с признаком «по виду
+    # ведётся остаток» (основной и ДВА отгула - в днях и в часах) + виды с событиями. Без
+    # признака (sick, study, business_trip, unpaid, maternity_childcare) и неактивный
+    # additional_paid не показываются. Доступность отгула по графику здесь не реализована
+    # (T-M3-13/T-M3-14): сегодня оба вида видны всем.
+    assert set(by_code) == {"annual_paid", "time_off", "time_off_hours"}
     assert Decimal(by_code["time_off"]["balance"]) == 0  # осмысленный ноль: компенсации нет
     assert by_code["time_off"]["history"] == []
     assert by_code["time_off"]["unit"] == "working_days"
+    assert Decimal(by_code["time_off_hours"]["balance"]) == 0
+    assert by_code["time_off_hours"]["history"] == []
+    assert by_code["time_off_hours"]["unit"] == "hours"
     main = by_code["annual_paid"]
     assert Decimal(main["balance"]) > 0
     assert Decimal(main["total_balance"]) == Decimal(main["balance"])
@@ -123,6 +128,42 @@ async def test_fr_bal_002_opening_my_balance_gives_the_main_type_with_its_histor
     assert body["as_of"] == TODAY.isoformat()
 
 
+async def test_fr_dayoff_001_the_hours_type_counts_in_hours_and_does_not_mix_with_the_days_type(
+    db_session, api_client
+) -> None:
+    # FR-DAYOFF-001, раздел 13 п. 47 (T-M3-31): счётчик компенсации - остаток по виду отгула,
+    # единица - свойство ВИДА. Событие 8.00 по часовому виду даёт остаток 8.00 В ЧАСАХ;
+    # дневной отгул (его единица - рабочие дни) свои события считает отдельно, суммы не
+    # смешиваются.
+    ctx, employee, own = await _setup(db_session)
+    hr = await _account(db_session, "hr_admin", "hr-hours@company.local")
+    ids = {
+        row.code: row.id
+        for row in await db_session.execute(
+            text("SELECT id, code FROM leave_types WHERE code IN ('time_off', 'time_off_hours')")
+        )
+    }
+    for code, quantity in (("time_off_hours", "8"), ("time_off", "3")):
+        adjusted = await api_client.post(
+            _url(employee.id, "/adjust"),
+            json={"leave_type_id": ids[code], "quantity": quantity, "reason": "Накопление"},
+            headers=bearer_header(hr),
+        )
+        assert adjusted.status_code == 200
+        assert Decimal(adjusted.json()["balance"]) == Decimal(quantity)
+
+    response = await api_client.get(_url(employee.id), headers=bearer_header(own))
+
+    by_code = {item["code"]: item for item in response.json()["balances"]}
+    assert (by_code["time_off_hours"]["unit"], by_code["time_off_hours"]["balance"]) == (
+        "hours",
+        "8.00",
+    )
+    assert (by_code["time_off"]["unit"], by_code["time_off"]["balance"]) == ("working_days", "3.00")
+    assert by_code["time_off_hours"]["total_balance"] == "8.00"  # дни в часы не подмешались
+    assert by_code["time_off"]["total_balance"] == "3.00"  # часы в дни не подмешались
+
+
 async def test_fr_bal_002_an_untracked_type_with_events_still_appears_with_its_unit(
     db_session, api_client
 ) -> None:
@@ -142,7 +183,7 @@ async def test_fr_bal_002_an_untracked_type_with_events_still_appears_with_its_u
 
     by_code = {item["code"]: item for item in response.json()["balances"]}
     # study без признака, но с событием: история не прячется; sick, business_trip - без событий
-    assert set(by_code) == {"annual_paid", "time_off", "study"}
+    assert set(by_code) == {"annual_paid", "time_off", "time_off_hours", "study"}
     assert by_code["study"]["unit"] == "calendar_days"  # единица из справочника
     assert Decimal(by_code["study"]["balance"]) == Decimal("8")
 
@@ -769,6 +810,10 @@ async def test_an_inactive_main_leave_type_is_still_shown_but_cannot_be_adjusted
     )
 
     assert read.status_code == 200
-    # Неактивный основной виден по событию (ленивое начисление его записало), отгул - по признаку.
-    assert [b["code"] for b in read.json()["balances"]] == ["annual_paid", "time_off"]
+    # Неактивный основной виден по событию (ленивое начисление его записало), отгулы - по признаку.
+    assert [b["code"] for b in read.json()["balances"]] == [
+        "annual_paid",
+        "time_off",
+        "time_off_hours",
+    ]
     assert adjust.status_code == 400

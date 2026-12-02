@@ -249,3 +249,64 @@ def test_parse_xlsx_rejects_zip_bomb_before_decompressing() -> None:
     # MAX_FILE_SIZE_BYTES, который сработал бы по другой причине.
     with pytest.raises(ImportFileError, match=str(MAX_XLSX_UNCOMPRESSED_BYTES)):
         parse_import_file("employees.xlsx", content)
+
+
+def _xlsx_with_extra_columns(*extra: str) -> bytes:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append([*EXPECTED_COLUMNS, *extra])
+    sheet.append(
+        ["Иван Иванов", "P-1", "IT", "Инженер", "2024-01-15", "i@company.local", "standard"]
+        + [None] * (len(EXPECTED_COLUMNS) - 7)
+        + ["x"] * len(extra)
+    )
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("column", ["initial_balance_time_off_hours", "initial_balance_study"])
+def test_fr_emp_003_1_an_unexpected_balance_column_rejects_the_whole_csv(column: str) -> None:
+    # FR-EMP-003/1 (ревью PR #208): колонка остатка, которой Система не ждёт, - ОШИБКА ФАЙЛА, а не
+    # молча проигнорированное поле: иначе отсутствие остатка выглядело бы фактом. Текст называет
+    # колонку и говорит, что остаток вносится иначе.
+    content = (
+        _HEADER_LINE
+        + f",{column}\nИван Иванов,P-1,IT,Инженер,2024-01-15,i@company.local,standard,,,,,,8\n"
+    ).encode()
+
+    with pytest.raises(ImportFileError) as error:
+        parse_import_file("employees.csv", content)
+
+    assert column in str(error.value)
+    assert "ручной корректировкой" in str(error.value)
+
+
+def test_fr_emp_003_1_an_unexpected_balance_column_rejects_the_whole_xlsx() -> None:
+    with pytest.raises(ImportFileError, match="initial_balance_time_off_hours"):
+        parse_import_file(
+            "employees.xlsx", _xlsx_with_extra_columns("initial_balance_time_off_hours")
+        )
+
+
+def test_fr_emp_003_1_other_extra_columns_are_still_ignored_csv() -> None:
+    # FR-EMP-003/1, граница: прочие лишние колонки по-прежнему игнорируются (выгрузки HR несут
+    # посторонние поля): файл принимается, строка читается.
+    content = (
+        _HEADER_LINE
+        + ",comment,department_code\nИван Иванов,P-1,IT,Инженер,2024-01-15,i@company.local,"
+        "standard,,,,,,заметка,D-7\n"
+    ).encode()
+
+    (row,) = parse_import_file("employees.csv", content)
+
+    assert row.values["personnel_number"] == "P-1"
+    assert row.values["comment"] == "заметка"  # колонка прочитана и дальше не используется
+
+
+def test_fr_emp_003_1_other_extra_columns_are_still_ignored_xlsx() -> None:
+    (row,) = parse_import_file(
+        "employees.xlsx", _xlsx_with_extra_columns("comment", "department_code")
+    )
+
+    assert row.values["personnel_number"] == "P-1"

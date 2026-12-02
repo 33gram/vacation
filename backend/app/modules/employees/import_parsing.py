@@ -23,11 +23,15 @@ from openpyxl import load_workbook
 # пустые ЗНАЧЕНИЯ в них — не ошибка (руководитель пуст только для вершины
 # иерархии, leave_category не заполняется на MVP).
 #
-# Три последние колонки - НАЧАЛЬНЫЙ ОСТАТОК на дату импорта по видам, по которым Система ведёт
-# остаток (`FR-EMP-003/3`, `T-M1-36`): имя колонки - `initial_balance_` + код вида
-# (`BALANCE_COLUMNS`). Они обязаны присутствовать в заголовке по той же причине, что
+# Три последние колонки - НАЧАЛЬНЫЙ ОСТАТОК на дату импорта по ТРЁМ из видов, по которым Система
+# ведёт остаток (`FR-EMP-003/3`, `T-M1-36`): имя колонки - `initial_balance_` + код вида
+# (`BALANCE_COLUMNS`). Видов с остатком ЧЕТЫРЕ (после `T-M3-31` добавлен отгул в часах,
+# `time_off_hours`), колонок остаётся три - явная оговорка критерия; колонку для часового вида
+# заведёт `T-M2-47`, а до неё файл с такой колонкой отклоняется (`BALANCE_COLUMN_PREFIX`,
+# `_require_expected_columns`). Колонки обязаны присутствовать в заголовке по той же причине, что
 # `leave_category`: файл без них - файл не той версии, и молчаливое «остатков нет» было бы
 # ошибкой выгрузки, принятой за факт; пустое ЗНАЧЕНИЕ допустимо (события нет).
+BALANCE_COLUMN_PREFIX = "initial_balance_"
 BALANCE_COLUMNS = {
     "initial_balance_annual_paid": "annual_paid",
     "initial_balance_additional_paid": "additional_paid",
@@ -106,9 +110,28 @@ def parse_import_file(filename: str, content: bytes) -> list[ParsedRow]:
 
 
 def _require_expected_columns(header: list[str]) -> None:
+    """Обязательные колонки на месте и нет колонки НАЧАЛЬНОГО ОСТАТКА, которой Система не ждёт
+    (`FR-EMP-003/1`, ревью PR #208): `initial_balance_*` вне `BALANCE_COLUMNS` отклоняет файл
+    целиком, потому что молча проигнорированная колонка остатка выдала бы отсутствие остатка
+    за факт (так сегодня выглядел бы `initial_balance_time_off_hours`). ПРОЧИЕ лишние колонки
+    по-прежнему игнорируются - выгрузки HR часто несут посторонние поля; это послабление
+    записано в `FR-EMP-003/1`."""
     missing = [column for column in EXPECTED_COLUMNS if column not in header]
     if missing:
         raise ImportFileError(f"Отсутствуют обязательные колонки: {', '.join(missing)}")
+    unexpected = [
+        column
+        for column in header
+        if column.startswith(BALANCE_COLUMN_PREFIX) and column not in BALANCE_COLUMNS
+    ]
+    if unexpected:
+        listed = ", ".join(f"«{column}»" for column in unexpected)
+        raise ImportFileError(
+            f"Колонка начального остатка {listed} не поддерживается: остаток по этому виду "
+            "отпуска в файле не принимается, внесите его ручной корректировкой остатка. "
+            "Колонки остатка принимаются только по основному оплачиваемому отпуску, "
+            "дополнительному отпуску и отгулу в рабочих днях"
+        )
 
 
 def _row_values(header: list[str], raw_row: list[str | None]) -> dict[str, str | None]:

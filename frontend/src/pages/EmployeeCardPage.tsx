@@ -14,6 +14,7 @@ import type { EmployeeFormValues } from "../components/EmployeeForm";
 import { parseEmployeeFormError } from "../components/employeeFormError";
 import type { EmployeeFormSubmitError } from "../components/employeeFormError";
 import { TerminatedBalanceBlock } from "../components/TerminatedBalanceBlock";
+import { lateEventsWarning } from "../entities/balance";
 import { departmentNameById } from "../entities/department";
 import {
   AUTH_TYPE_LABELS,
@@ -73,6 +74,9 @@ export function EmployeeCardPage() {
     setIsDeactivateModalOpen(true);
   };
   const [deactivateError, setDeactivateError] = useState<string | null>(null);
+  // Предупреждение `FR-EMP-004/11` из ответа деактивации: окно закрывается, а это остаётся над
+  // карточкой, пока его не закроют (деактивация прошла, отказа нет).
+  const [deactivateWarning, setDeactivateWarning] = useState<string | null>(null);
   const [deactivating, setDeactivating] = useState(false);
 
   const employeeQuery = useEmployeeQuery(employeeId);
@@ -164,8 +168,11 @@ export function EmployeeCardPage() {
       return;
     }
 
-    await queryClient.setQueryData(["employee", employeeId], data);
+    // В кэш карточки уходит сама карточка, без поля предупреждения.
+    const { events_after_termination: lateEvents, ...card } = data;
+    await queryClient.setQueryData(["employee", employeeId], card);
     await queryClient.invalidateQueries({ queryKey: ["employees"] });
+    setDeactivateWarning(lateEventsWarning(lateEvents));
     setIsDeactivateModalOpen(false);
   };
 
@@ -217,6 +224,18 @@ export function EmployeeCardPage() {
           <Alert type="error" message={deactivateError} showIcon style={{ marginTop: 16 }} />
         )}
       </Modal>
+
+      {deactivateWarning && (
+        <Alert
+          type="warning"
+          showIcon
+          closable
+          style={{ marginTop: 16 }}
+          message={deactivateWarning}
+          description="Сотрудник деактивирован. Исправление - ручная корректировка остатка с датой не позже даты увольнения."
+          onClose={() => setDeactivateWarning(null)}
+        />
+      )}
 
       {isEditing ? (
         <div style={{ marginTop: 24, maxWidth: 480 }}>

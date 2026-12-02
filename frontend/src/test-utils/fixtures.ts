@@ -139,6 +139,7 @@ export function balancesResponse(
     termination_date: null,
     capped_at_termination: false,
     has_termination_closeout: false,
+    events_after_termination: 0,
     balances,
     ...overrides,
   };

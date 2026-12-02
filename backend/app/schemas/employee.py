@@ -39,6 +39,14 @@ class EmployeeOut(BaseModel):
     auth_type: EmployeeAuthType
 
 
+class EmployeeDeactivateOut(EmployeeOut):
+    """Ответ деактивации: карточка и предупреждение `FR-EMP-004/11` - сколько событий журнала
+    остатка датировано позже даты увольнения и в остаток на неё не входит (`T-M1-37`, раздел 13
+    п. 46); 0 - таких нет. Деактивация проходит в любом случае."""
+
+    events_after_termination: int
+
+
 class EmployeeCardFields(BaseModel):
     """Девять полей карточки, общих для создания и правки (PR review:
     раньше этот список был продублирован в `EmployeeCreate`,

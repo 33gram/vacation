@@ -669,3 +669,98 @@ async def test_known_boundary_an_adjustment_made_before_the_deactivation_may_fal
 
     frozen = await _read(api_client, employee_id, admin)
     assert all(item["entry_date"] <= LEFT.isoformat() for item in _main(frozen)["history"])
+
+
+async def _deactivate_json(api_client, employee_id: int, admin, on: datetime.date) -> dict:
+    response = await _deactivate(api_client, employee_id, admin, on)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _late_types(db_session, employee_id: int, on: datetime.date) -> list[str]:
+    events = await _events(db_session, employee_id)
+    return sorted(e.entry_type for e in events if e.entry_date > on)
+
+
+async def test_fr_emp_004_11_a_correction_dated_after_a_backdated_termination_gives_a_warning(
+    db_session, api_client
+) -> None:
+    # FR-EMP-004/11 (решение заказчика, раздел 13 п. 46): последовательность, измеренная ревью:
+    # корректировка работающего датирована бизнес-днём, потом увольнение ЗАДНИМ числом. Деактивация
+    # ПРОХОДИТ, ответ деактивации и ответ остатка называют одно и то же число; остаток на дату
+    # увольнения от предупреждения не меняется (заморозка прежняя). Число - ВСЕ события позже
+    # даты: ручная корректировка и шаги начисления, записанные, пока сотрудник работал (измерено).
+    employee, admin = await _staff(db_session)
+    employee_id = employee.id
+    leave_type_id = _main(await _read(api_client, employee_id, admin))["leave_type_id"]
+    at_left = _main(await _read(api_client, employee_id, admin, LEFT))["total_balance"]
+    adjusted = await _adjust_via_api(api_client, employee_id, admin, leave_type_id)
+    assert adjusted.status_code == 200  # работающему: датировано бизнес-днём
+
+    body = await _deactivate_json(api_client, employee_id, admin, LEFT)
+
+    late = await _late_types(db_session, employee_id, LEFT)
+    assert late.count("manual_adjustment") == 1
+    assert set(late) <= {"manual_adjustment", "accrual", "recalculation"}
+    assert body["employment_status"] == "terminated"
+    assert body["events_after_termination"] == len(late) >= 1
+    assert len(await _marks(db_session, employee_id)) == 1  # деактивация прошла целиком
+    read = await _read(api_client, employee_id, admin)
+    assert read["events_after_termination"] == len(late)
+    assert _main(read)["total_balance"] == at_left  # события в остаток не входят
+
+
+async def test_fr_emp_004_11_there_is_no_warning_without_events_after_the_termination_date(
+    db_session, api_client
+) -> None:
+    # FR-EMP-004/11, обратное: событий позже даты нет - в обоих местах 0. Увольнение сегодняшним
+    # днём: всё записанное не позже него (задним числом остались бы шаги начисления).
+    employee, admin = await _staff(db_session)
+    employee_id = employee.id
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 0
+
+    body = await _deactivate_json(api_client, employee_id, admin, TODAY)
+
+    assert await _late_types(db_session, employee_id, TODAY) == []
+    assert body["events_after_termination"] == 0
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 0
+
+
+async def test_fr_emp_004_11_the_warning_counts_events_of_every_kind(
+    db_session, api_client
+) -> None:
+    # FR-EMP-004/11: считаются события ЛЮБОГО типа. К уже записанным позже даты шагам начисления
+    # вставлены напрямую корректировка и начисление - число растёт ровно на два.
+    employee, admin = await _staff(db_session)
+    employee_id = employee.id
+    await _read(api_client, employee_id, admin)
+    await _deactivate_json(api_client, employee_id, admin, LEFT)
+    before = (await _read(api_client, employee_id, admin))["events_after_termination"]
+    assert before == len(await _late_types(db_session, employee_id, LEFT))
+
+    await _insert_late_events(db_session, employee, admin, TODAY)
+
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == before + 2
+
+
+async def test_measured_nothing_new_is_written_after_the_termination_date_once_deactivated(
+    db_session, api_client
+) -> None:
+    # ИЗМЕРЕНИЕ (раздел 13 п. 46): ПОСЛЕ деактивации ничего нового за дату увольнения не пишется:
+    # начисление идёт по `min(as_of, termination_date)`, закрытия пересчёта датированы прежними
+    # шагами. После чтения на далёкую дату и сдвига даты приёма (допустимого, не позже увольнения)
+    # событий позже даты нет. Те, что есть при ЗАДНЕМ увольнении, записаны ДО деактивации.
+    employee, admin = await _staff(db_session)
+    employee_id = employee.id
+    await _deactivate(api_client, employee_id, admin, LEFT)
+    await _read(api_client, employee_id, admin, TODAY + datetime.timedelta(days=3 * 365))
+    moved = await _put_hire_date(
+        db_session, api_client, employee_id, admin, HIRED + datetime.timedelta(days=10)
+    )
+    assert moved.status_code == 200, moved.text
+    await _read(api_client, employee_id, admin, TODAY + datetime.timedelta(days=3 * 365))
+
+    late = [e.entry_type for e in await _events(db_session, employee_id) if e.entry_date > LEFT]
+
+    assert late == []
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 0

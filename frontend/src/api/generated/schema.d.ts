@@ -613,6 +613,8 @@ export interface components {
             capped_at_termination: boolean;
             /** Has Termination Closeout */
             has_termination_closeout: boolean;
+            /** Events After Termination */
+            events_after_termination: number;
             /** Balances */
             balances: components["schemas"]["LeaveTypeBalanceOut"][];
         };
@@ -662,6 +664,48 @@ export interface components {
              * Format: date
              */
             termination_date: string;
+        };
+        /**
+         * EmployeeDeactivateOut
+         * @description Ответ деактивации: карточка и предупреждение `FR-EMP-004/11` - сколько событий журнала
+         *     остатка датировано позже даты увольнения и в остаток на неё не входит (`T-M1-37`, раздел 13
+         *     п. 46); 0 - таких нет. Деактивация проходит в любом случае.
+         */
+        EmployeeDeactivateOut: {
+            /** Id */
+            id: number;
+            /** Full Name */
+            full_name: string;
+            /** Personnel Number */
+            personnel_number: string;
+            /** Department Id */
+            department_id: number | null;
+            /** Position */
+            position: string;
+            /**
+             * Hire Date
+             * Format: date
+             */
+            hire_date: string;
+            /** Manager Id */
+            manager_id: number | null;
+            /** Email */
+            email: string;
+            /** Work Schedule Type */
+            work_schedule_type: string;
+            /** Employment Status */
+            employment_status: string;
+            /** Termination Date */
+            termination_date: string | null;
+            /** Leave Category */
+            leave_category: string | null;
+            /**
+             * Auth Type
+             * @enum {string}
+             */
+            auth_type: "ldap" | "local";
+            /** Events After Termination */
+            events_after_termination: number;
         };
         /** EmployeeOut */
         EmployeeOut: {
@@ -2050,7 +2094,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["EmployeeOut"];
+                    "application/json": components["schemas"]["EmployeeDeactivateOut"];
                 };
             };
             /** @description Bad Request */

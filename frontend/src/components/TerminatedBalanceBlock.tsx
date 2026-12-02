@@ -4,7 +4,12 @@ import type { ColumnsType } from "antd/es/table";
 import { prefixedMessages } from "../api/errors";
 import { formatDate } from "../app/format";
 import { EmptyState, ErrorLoadingState, LoadingState } from "../app/states";
-import { formatAmount, formatQuantity, type LeaveTypeBalance } from "../entities/balance";
+import {
+  formatAmount,
+  formatQuantity,
+  lateEventsWarning,
+  type LeaveTypeBalance,
+} from "../entities/balance";
 import { BalancesLoadError, useMyBalancesQuery } from "../entities/useMyBalancesQuery";
 
 function isNegative(value: string): boolean {
@@ -110,6 +115,15 @@ export function TerminatedBalanceBlock({
           />
         ) : (
           <Alert type="info" showIcon message="Отметки о фиксации в журнале нет" />
+        )}
+        {lateEventsWarning(data.events_after_termination) !== null && (
+          // `FR-EMP-004/11`: число присылает сервер (та же функция, что в ответе деактивации).
+          <Alert
+            type="warning"
+            showIcon
+            message={lateEventsWarning(data.events_after_termination)}
+            description="Исправление - ручная корректировка остатка с датой не позже даты увольнения."
+          />
         )}
         {balances.some((balance) => isNegative(balance.total_balance)) && (
           <Alert

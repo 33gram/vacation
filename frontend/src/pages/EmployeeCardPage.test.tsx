@@ -647,6 +647,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
       termination_date: "2026-06-15",
       capped_at_termination: false,
       has_termination_closeout: true,
+      events_after_termination: 0,
       balances: [
         {
           leave_type_id: 1,
@@ -771,6 +772,27 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
     ).toBeInTheDocument();
   });
 
+  it("names the events dated after the termination date that are not in the balance", async () => {
+    mockCard({ status: 200, body: balances({ events_after_termination: 2 }) });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(
+      await section.findByText(
+        "2 события с датой позже даты увольнения не входят в остаток на дату увольнения",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("draws no late-events line when there are none", async () => {
+    mockCard({ status: 200, body: balances() });
+    renderApp("/employees/2");
+    const section = await block();
+
+    await section.findByText(/Отметка о фиксации:/);
+    expect(section.queryByText(/с датой позже даты увольнения/)).not.toBeInTheDocument();
+  });
+
   it("is not drawn for an active employee, and the balance is not requested", async () => {
     const requested = mockCard({ status: 200, body: balances() }, EMPLOYEE);
     renderApp("/employees/2");
@@ -826,5 +848,70 @@ describe("a hire date after the termination date (FR-EMP-004/3, PR #207 review)"
       await screen.findByText("Дата приёма не может быть позже даты увольнения (15.06.2026)."),
     ).toBeInTheDocument();
     expect(screen.queryByText(/hire_date:/)).not.toBeInTheDocument();
+  });
+});
+
+describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
+  function mockDeactivation(late: number) {
+    setAccessToken("token");
+    setFetchHandler((method, pathname, init) => {
+      if (method === "GET" && pathname === "/api/auth/me") {
+        return { status: 200, body: meResponse({ role: "hr_admin", must_change_password: false }) };
+      }
+      if (method === "GET" && pathname === "/api/departments") {
+        return { status: 200, body: DEPARTMENTS };
+      }
+      if (method === "GET" && pathname === "/api/employees") {
+        return { status: 200, body: [MANAGER, EMPLOYEE] };
+      }
+      if (method === "GET" && pathname === "/api/employees/2") {
+        return { status: 200, body: EMPLOYEE };
+      }
+      if (method === "GET" && pathname === "/api/employees/2/balances") {
+        return { status: 400, body: { detail: "as_of: нет данных" } };
+      }
+      if (method === "POST" && pathname === "/api/employees/2/deactivate") {
+        const body = JSON.parse(init.body as string) as { termination_date: string };
+        return {
+          status: 200,
+          body: {
+            ...EMPLOYEE,
+            employment_status: "terminated",
+            termination_date: body.termination_date,
+            events_after_termination: late,
+          },
+        };
+      }
+      return null;
+    });
+  }
+
+  async function deactivate() {
+    renderApp("/employees/2");
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Петров Пётр Петрович" });
+    await user.click(screen.getByRole("button", { name: "Деактивировать" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Деактивировать" }));
+    await screen.findByText("Уволен", { exact: false });
+  }
+
+  it("leaves a closable strip over the card with the number from the answer, and the card is terminated", async () => {
+    mockDeactivation(1);
+    await deactivate();
+
+    expect(
+      await screen.findByText(
+        "1 событие с датой позже даты увольнения не входит в остаток на дату увольнения",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Сотрудник деактивирован/)).toBeInTheDocument();
+  });
+
+  it("shows no strip when the answer says there are no such events", async () => {
+    mockDeactivation(0);
+    await deactivate();
+
+    expect(screen.queryByText(/с датой позже даты увольнения/)).not.toBeInTheDocument();
   });
 });

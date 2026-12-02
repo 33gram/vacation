@@ -29,7 +29,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db_session
 from app.models.account import Account
 from app.modules.auth.rbac import get_current_account, require_roles
-from app.modules.balances.service import BalanceConflictError, BalanceEntryError
+from app.modules.balances.service import (
+    BalanceConflictError,
+    BalanceEntryError,
+    count_entries_after_date,
+)
 from app.modules.employees import employee_service
 from app.modules.employees.import_parsing import ImportFileError, parse_import_file
 from app.modules.employees.import_service import import_employees
@@ -37,6 +41,7 @@ from app.modules.employees.unique_violations import UniqueValueConflictError
 from app.schemas.employee import (
     EmployeeCreate,
     EmployeeDeactivate,
+    EmployeeDeactivateOut,
     EmployeeOut,
     EmployeeUpdate,
     ImportRowError,
@@ -180,7 +185,7 @@ async def update_employee(
 
 @router.post(
     "/{employee_id}/deactivate",
-    response_model=EmployeeOut,
+    response_model=EmployeeDeactivateOut,
     responses=error_responses(400, 404),
 )
 async def deactivate_employee(
@@ -188,7 +193,7 @@ async def deactivate_employee(
     payload: EmployeeDeactivate,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(_require_employee_admin),
-) -> EmployeeOut:
+) -> EmployeeDeactivateOut:
     try:
         employee = await employee_service.deactivate_employee(
             session, employee_id, payload, actor_account_id=account.id
@@ -197,4 +202,9 @@ async def deactivate_employee(
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    return await employee_service.to_employee_out(session, employee)
+    card = await employee_service.to_employee_out(session, employee)
+    # Предупреждение `FR-EMP-004/11` (раздел 13 п. 46): деактивация уже прошла и закоммичена,
+    # события позже даты увольнения только называются; ту же функцию зовёт ответ остатка.
+    # `termination_date` у только что уволенного задан всегда.
+    late = await count_entries_after_date(session, employee.id, employee.termination_date)
+    return EmployeeDeactivateOut(**card.model_dump(), events_after_termination=late)

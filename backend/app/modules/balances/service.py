@@ -491,6 +491,36 @@ async def record_termination_closeout(
     await session.flush()
 
 
+async def count_entries_after_date(
+    session: AsyncSession, employee_id: int, after: datetime.date
+) -> int:
+    """Сколько событий журнала сотрудника (по ЛЮБОМУ виду отпуска) датировано ПОЗЖЕ `after`
+    (`FR-EMP-004/11`, `T-M1-37`, раздел 13 п. 46): `after` - дата увольнения, эти события в
+    остаток на неё не входят. ОДНА функция для двух мест, где это видно, - ответа деактивации и
+    ответа остатка уволенного; слой `employees` журнала не читает (сторож журнала).
+
+    ИЗМЕРЕНО (`test_termination_closeout.py`), какие типы там возможны. Начисление УВОЛЕННОМУ
+    за дату увольнения не идёт (`min(as_of, termination_date)`), но пока сотрудник работал,
+    ленивое начисление писалось до сегодняшнего дня, поэтому при увольнении ЗАДНИМ числом шаги
+    начисления после даты остаются в журнале: `accrual` там возможен и бывает (прогон: шаг
+    30.11.2026 при дате увольнения 02.11.2026), как и закрывающие его `recalculation`. Возможны
+    также `manual_adjustment` (корректировка работающего, датированная бизнес-днём) и
+    `initial_import` (дата импорта - бизнес-день). `usage`/`usage_reversal` пишет M3
+    (`T-M3-34`), сегодня их никто не пишет; `termination_closeout` датирован ровно датой
+    увольнения, не позже. Функция считает ВСЕ типы, как решил заказчик (раздел 13 п. 46)."""
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(LeaveBalanceEntry)
+            .where(
+                LeaveBalanceEntry.employee_id == employee_id,
+                LeaveBalanceEntry.entry_date > after,
+            )
+        )
+        or 0
+    )
+
+
 async def has_termination_closeout(session: AsyncSession, employee_id: int) -> bool:
     """Есть ли у сотрудника отметка фиксации (`FR-EMP-004/10`): у деактивированных до
     `T-M1-37` её нет, и называть их остаток зафиксированным нельзя."""

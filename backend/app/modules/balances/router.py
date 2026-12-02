@@ -45,6 +45,7 @@ from app.modules.balances.service import (
     BalanceEntryError,
     accrue_before_read,
     adjust_balance,
+    count_entries_after_date,
     forecast_accrual,
     get_accrual_years,
     get_balance,
@@ -248,6 +249,11 @@ async def get_employee_balances(
         termination_date=termination,
         capped_at_termination=capped,
         has_termination_closeout=await has_termination_closeout(session, employee_id),
+        events_after_termination=(
+            await count_entries_after_date(session, employee_id, termination)
+            if termination is not None
+            else 0
+        ),
         balances=out,
     )
 

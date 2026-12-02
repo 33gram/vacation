@@ -779,7 +779,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
 
     expect(
       await section.findByText(
-        "2 события с датой позже даты увольнения не входят в остаток на дату увольнения",
+        "2 события журнала (не считая автоматического начисления) с датой позже даты увольнения не входят в остаток на дату увольнения",
       ),
     ).toBeInTheDocument();
   });
@@ -902,7 +902,7 @@ describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
 
     expect(
       await screen.findByText(
-        "1 событие с датой позже даты увольнения не входит в остаток на дату увольнения",
+        "1 событие журнала (не считая автоматического начисления) с датой позже даты увольнения не входит в остаток на дату увольнения",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText(/Сотрудник деактивирован/)).toBeInTheDocument();

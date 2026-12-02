@@ -682,14 +682,40 @@ async def _late_types(db_session, employee_id: int, on: datetime.date) -> list[s
     return sorted(e.entry_type for e in events if e.entry_date > on)
 
 
-async def test_fr_emp_004_11_a_correction_dated_after_a_backdated_termination_gives_a_warning(
+async def _insert_event(
+    db_session, employee, admin, entry_type: str, quantity: str, on: datetime.date
+) -> None:
+    """Событие напрямую, в рабочий год даты `on`: типы, которые через API позже даты увольнения
+    не создать (начальный остаток, пересчёт)."""
+    leave_type_id = await db_session.scalar(
+        text("SELECT id FROM leave_types WHERE code = 'annual_paid'")
+    )
+    start, end = working_year_containing(employee.hire_date, on)
+    needs_reason = entry_type in ("manual_adjustment", "recalculation")
+    db_session.add(
+        LeaveBalanceEntry(
+            employee_id=employee.id,
+            leave_type_id=leave_type_id,
+            working_year_start=start,
+            working_year_end=end,
+            entry_type=entry_type,
+            quantity=Decimal(quantity),
+            entry_date=on,
+            reason="Тест" if needs_reason else None,
+            actor_account_id=admin.id if entry_type != "accrual" else None,
+        )
+    )
+    await db_session.flush()
+
+
+async def test_fr_emp_004_11_the_review_sequence_gives_one_warning_not_two(
     db_session, api_client
 ) -> None:
-    # FR-EMP-004/11 (решение заказчика, раздел 13 п. 46): последовательность, измеренная ревью:
-    # корректировка работающего датирована бизнес-днём, потом увольнение ЗАДНИМ числом. Деактивация
-    # ПРОХОДИТ, ответ деактивации и ответ остатка называют одно и то же число; остаток на дату
-    # увольнения от предупреждения не меняется (заморозка прежняя). Число - ВСЕ события позже
-    # даты: ручная корректировка и шаги начисления, записанные, пока сотрудник работал (измерено).
+    # FR-EMP-004/11 (решение заказчика, раздел 13 п. 46, уточнено измерением): последовательность
+    # ревью - корректировка работающего датирована бизнес-днём, потом увольнение ЗАДНИМ числом.
+    # В журнале позже даты остаются шаг начисления И ручная корректировка (измерено: `accrual`
+    # 30.11 и `manual_adjustment` 02.12 при дате увольнения 02.11); предупреждение называет ОДИН:
+    # автоматическое начисление не считается. Деактивация проходит, остаток на дату не меняется.
     employee, admin = await _staff(db_session)
     employee_id = employee.id
     leave_type_id = _main(await _read(api_client, employee_id, admin))["leave_type_id"]
@@ -701,20 +727,40 @@ async def test_fr_emp_004_11_a_correction_dated_after_a_backdated_termination_gi
 
     late = await _late_types(db_session, employee_id, LEFT)
     assert late.count("manual_adjustment") == 1
+    assert "accrual" in late  # шаг начисления тоже позже даты - и именно он не считается
     assert set(late) <= {"manual_adjustment", "accrual", "recalculation"}
     assert body["employment_status"] == "terminated"
-    assert body["events_after_termination"] == len(late) >= 1
+    assert body["events_after_termination"] == 1
     assert len(await _marks(db_session, employee_id)) == 1  # деактивация прошла целиком
     read = await _read(api_client, employee_id, admin)
-    assert read["events_after_termination"] == len(late)
+    assert read["events_after_termination"] == 1
     assert _main(read)["total_balance"] == at_left  # события в остаток не входят
+
+
+async def test_fr_emp_004_11_a_backdated_termination_without_manual_records_gives_no_warning(
+    db_session, api_client
+) -> None:
+    # FR-EMP-004/11, ГЛАВНЫЙ случай фильтра: увольнение задним числом БЕЗ ручных записей. Шаг
+    # начисления после даты в журнале есть (записан, пока сотрудник работал), но предупреждения
+    # нет - ни в ответе деактивации, ни в ответе остатка.
+    employee, admin = await _staff(db_session)
+    employee_id = employee.id
+    await _read(api_client, employee_id, admin)  # начисление до сегодняшнего дня записано
+    assert "accrual" in [
+        e.entry_type for e in await _events(db_session, employee_id) if e.entry_date > LEFT
+    ]
+
+    body = await _deactivate_json(api_client, employee_id, admin, LEFT)
+
+    assert set(await _late_types(db_session, employee_id, LEFT)) == {"accrual"}  # только оно
+    assert body["events_after_termination"] == 0
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 0
 
 
 async def test_fr_emp_004_11_there_is_no_warning_without_events_after_the_termination_date(
     db_session, api_client
 ) -> None:
-    # FR-EMP-004/11, обратное: событий позже даты нет - в обоих местах 0. Увольнение сегодняшним
-    # днём: всё записанное не позже него (задним числом остались бы шаги начисления).
+    # FR-EMP-004/11, обратное: событий позже даты нет вовсе - 0. Увольнение сегодняшним днём.
     employee, admin = await _staff(db_session)
     employee_id = employee.id
     assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 0
@@ -726,21 +772,27 @@ async def test_fr_emp_004_11_there_is_no_warning_without_events_after_the_termin
     assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 0
 
 
-async def test_fr_emp_004_11_the_warning_counts_events_of_every_kind(
+async def test_fr_emp_004_11_the_warning_counts_every_kind_except_the_automatic_ones(
     db_session, api_client
 ) -> None:
-    # FR-EMP-004/11: считаются события ЛЮБОГО типа. К уже записанным позже даты шагам начисления
-    # вставлены напрямую корректировка и начисление - число растёт ровно на два.
+    # FR-EMP-004/11: считаются корректировка и начальный остаток (и будущие `usage`), не
+    # считаются начисление и пересчёт - даже вставленные напрямую позже даты. Остаток уволенного
+    # нулей не получает: события в замороженное состояние не входят.
     employee, admin = await _staff(db_session)
     employee_id = employee.id
     await _read(api_client, employee_id, admin)
     await _deactivate_json(api_client, employee_id, admin, LEFT)
-    before = (await _read(api_client, employee_id, admin))["events_after_termination"]
-    assert before == len(await _late_types(db_session, employee_id, LEFT))
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 0
 
-    await _insert_late_events(db_session, employee, admin, TODAY)
+    await _insert_event(db_session, employee, admin, "accrual", "3", TODAY)
+    await _insert_event(db_session, employee, admin, "recalculation", "-1", TODAY)
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 0
 
-    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == before + 2
+    await _insert_event(db_session, employee, admin, "manual_adjustment", "7", TODAY)
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 1
+
+    await _insert_event(db_session, employee, admin, "initial_import", "5", TODAY)
+    assert (await _read(api_client, employee_id, admin))["events_after_termination"] == 2
 
 
 async def test_measured_nothing_new_is_written_after_the_termination_date_once_deactivated(

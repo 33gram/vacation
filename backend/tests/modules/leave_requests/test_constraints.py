@@ -503,3 +503,21 @@ async def test_known_boundary_a_cycle_of_related_requests_is_accepted_by_the_dat
         )
     }
     assert links == {first: second, second: first}
+
+
+@pytest.mark.parametrize("invisible", [" ", "​"])
+async def test_known_boundary_a_non_breaking_or_zero_width_space_passes_the_not_blank_check(
+    db_session, invisible: str
+) -> None:
+    # ГРАНИЦА (отчёт ревью PR #209, измерено): регулярное выражение PostgreSQL для не-пробельного
+    # символа считает неразрывный пробел (U+00A0) и пробел нулевой ширины (U+200B)
+    # не-пробельными, поэтому строка из одного такого символа проходит `ck_*_not_blank`; обычные
+    # пробелы, табуляция, перевод строки и, например, U+2003 ловятся. Выражение не усложняется
+    # (хрупко и зависит от локали): значения нормализует сервис (`T-M3-05`/`T-M3-21`), строка,
+    # пустая после нормализации, отклоняется. Тест закрепляет ПОВЕДЕНИЕ базы.
+    ctx = await _context(db_session)
+
+    await _insert(
+        db_session,
+        _row(ctx, document_number=invisible, trip_destination=invisible, trip_purpose=invisible),
+    )

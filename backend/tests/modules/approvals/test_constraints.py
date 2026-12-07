@@ -246,6 +246,11 @@ def _step(ctx: Context, **overrides: object) -> dict[str, object]:
     return row
 
 
+def _hr(ctx: Context, **overrides: object) -> dict[str, object]:
+    """Шаг HR: адресована роль, адресата нет."""
+    return _step(ctx, **({"approver_role": "hr_admin", "approver_employee_id": None} | overrides))
+
+
 def _closed(ctx: Context, status: str = "approved", **overrides: object) -> dict[str, object]:
     """Закрытый шаг: действие записано (кто и когда), статус не `pending`."""
     closed: dict[str, object] = {
@@ -287,8 +292,8 @@ async def test_a_step_position_is_unique_within_a_request(db_session) -> None:
     ctx = await _context(db_session)
     await _insert_step(db_session, _step(ctx))
 
-    message = await _rejected_step(db_session, _step(ctx, approver_role="hr_admin"))
-    await _insert_step(db_session, _step(ctx, step_order=2))  # следующая позиция - законно
+    message = await _rejected_step(db_session, _hr(ctx))
+    await _insert_step(db_session, _hr(ctx, step_order=2))  # следующая позиция - законно
 
     assert "uq_approval_steps_request_order" in message
 
@@ -310,20 +315,78 @@ async def test_a_step_status_outside_the_set_is_rejected_and_delegated_is_not_in
 async def test_a_step_role_outside_the_set_is_rejected(db_session) -> None:
     ctx = await _context(db_session)
 
-    message = await _rejected_step(db_session, _step(ctx, approver_role="director"))
+    message = await _rejected_step(
+        db_session, _step(ctx, approver_role="director", approver_employee_id=None)
+    )
 
     assert "ck_approval_steps_role" in message
 
 
-async def test_a_manager_step_needs_an_addressee_and_an_hr_step_does_not(db_session) -> None:
+async def test_the_addressee_is_set_exactly_when_the_step_is_the_managers(db_session) -> None:
+    # Двустороннее ограничение: `manager` без адресата и `hr_admin` С адресатом отвергаются; иначе
+    # шаг HR с адресатом попал бы через частичный индекс в «На согласовании» постороннего.
     ctx = await _context(db_session)
 
-    message = await _rejected_step(db_session, _step(ctx, approver_employee_id=None))
-    await _insert_step(
-        db_session, _step(ctx, approver_role="hr_admin", approver_employee_id=None)
-    )  # шаг HR адресован роли, а не человеку
+    manager_without = await _rejected_step(db_session, _step(ctx, approver_employee_id=None))
+    hr_with = await _rejected_step(
+        db_session, _step(ctx, approver_role="hr_admin", approver_employee_id=ctx.other_employee_id)
+    )
+    await _insert_step(db_session, _step(ctx))  # шаг руководителя с адресатом - законно
+    await _insert_step(db_session, _hr(ctx, step_order=2))  # шаг HR без адресата - законно
 
-    assert "ck_approval_steps_manager_addressee" in message
+    assert "ck_approval_steps_addressee_role" in manager_without
+    assert "ck_approval_steps_addressee_role" in hr_with
+
+
+async def test_a_request_has_one_manager_step_and_any_number_of_hr_steps(db_session) -> None:
+    ctx = await _context(db_session)
+    await _insert_step(db_session, _step(ctx))
+
+    second_manager = await _rejected_step(db_session, _step(ctx, step_order=2))
+    await _insert_step(db_session, _hr(ctx, step_order=2))  # другая роль - законно
+    await _insert_step(db_session, _hr(ctx, step_order=3))
+
+    assert "uq_approval_steps_one_manager" in second_manager
+
+
+async def test_the_one_manager_step_is_per_request_not_global(db_session) -> None:
+    first = await _context(db_session)
+    second = await _context(db_session)
+
+    await _insert_step(db_session, _step(first))
+    await _insert_step(db_session, _step(second))  # шаг руководителя другой заявки - законно
+
+
+async def test_a_route_has_one_manager_step_and_any_number_of_hr_steps(db_session) -> None:
+    ctx = await _context(db_session)
+    first = await _route(db_session)
+    second = await _insert(db_session, _ROUTE, {"t": ctx.leave_type_id, "d": None})
+    await _insert(db_session, _ROUTE_STEP, {"r": first, "o": 1, "role": "manager"})
+
+    second_manager = await _rejected(
+        db_session, _ROUTE_STEP + " RETURNING id", {"r": first, "o": 2, "role": "manager"}
+    )
+    await _insert(db_session, _ROUTE_STEP, {"r": first, "o": 2, "role": "hr_admin"})
+    await _insert(db_session, _ROUTE_STEP, {"r": first, "o": 3, "role": "hr_admin"})
+    # шаг руководителя другого маршрута - законно
+    await _insert(db_session, _ROUTE_STEP, {"r": second, "o": 1, "role": "manager"})
+
+    assert "uq_approval_route_steps_one_manager" in second_manager
+
+
+async def test_known_boundary_gaps_in_step_order_and_a_route_without_a_manager_are_accepted(
+    db_session,
+) -> None:
+    # ГРАНИЦЫ (`plan.md` §4): разрывы `step_order` допустимы намеренно (следующий шаг - минимальный
+    # `pending`); маршрут только из `hr_admin` и шаг HR раньше руководителя база не отвергает - это
+    # `T-M3-16`. Тест закрепляет поведение: если появится ограничение, границу надо пересмотреть.
+    ctx = await _context(db_session)
+    route_id = await _route(db_session)
+
+    await _insert(db_session, _ROUTE_STEP, {"r": route_id, "o": 5, "role": "hr_admin"})
+    await _insert(db_session, _ROUTE_STEP, {"r": route_id, "o": 9, "role": "manager"})
+    await _insert_step(db_session, _hr(ctx, step_order=1))
+    await _insert_step(db_session, _step(ctx, step_order=4))
 
 
 @pytest.mark.parametrize(
@@ -396,10 +459,26 @@ async def test_a_rejected_step_must_carry_a_reason_and_an_approved_one_need_not(
     rejected_without_reason = await _rejected_step(db_session, _closed(ctx, "rejected"))
     await _insert_step(db_session, _closed(ctx, "approved"))  # без причины - законно
     await _insert_step(
-        db_session, _closed(ctx, "approved", step_order=2, comment="Согласовано, хорошего отпуска")
+        db_session,
+        _closed(
+            ctx,
+            "approved",
+            step_order=2,
+            approver_role="hr_admin",
+            approver_employee_id=None,
+            comment="Согласовано, хорошего отпуска",
+        ),
     )
     await _insert_step(
-        db_session, _closed(ctx, "rejected", step_order=3, comment="Пересекается с проектом")
+        db_session,
+        _closed(
+            ctx,
+            "rejected",
+            step_order=3,
+            approver_role="hr_admin",
+            approver_employee_id=None,
+            comment="Пересекается с проектом",
+        ),
     )
 
     assert "ck_approval_steps_reject_reason" in rejected_without_reason
@@ -573,7 +652,7 @@ async def test_the_columns_are_exactly_the_decided_ones_and_have_no_defaults(db_
         assert defaults == {}, (table, defaults)
 
 
-async def test_the_two_measured_indexes_exist_and_nothing_else_is_indexed(db_session) -> None:
+async def test_the_expected_indexes_exist_and_nothing_else_is_indexed(db_session) -> None:
     rows = await db_session.execute(
         text(
             "SELECT tablename, indexname, indexdef FROM pg_indexes "
@@ -587,13 +666,20 @@ async def test_the_two_measured_indexes_exist_and_nothing_else_is_indexed(db_ses
         ("approval_routes", "uq_approval_routes_key"),
         ("approval_route_steps", "approval_route_steps_pkey"),
         ("approval_route_steps", "uq_approval_route_steps_order"),
+        ("approval_route_steps", "uq_approval_route_steps_one_manager"),
         ("approval_steps", "approval_steps_pkey"),
         ("approval_steps", "uq_approval_steps_request_order"),
+        ("approval_steps", "uq_approval_steps_one_manager"),
         ("approval_steps", "ix_approval_steps_pending_approver"),
         ("approval_delegations", "approval_delegations_pkey"),
         ("approval_delegations", "ix_approval_delegations_delegator_from"),
     }
     assert "NULLS NOT DISTINCT" in indexes[("approval_routes", "uq_approval_routes_key")]
+    for key in (
+        ("approval_steps", "uq_approval_steps_one_manager"),
+        ("approval_route_steps", "uq_approval_route_steps_one_manager"),
+    ):
+        assert "UNIQUE" in indexes[key] and "'manager'" in indexes[key], key
     partial = indexes[("approval_steps", "ix_approval_steps_pending_approver")]
     assert "(approver_employee_id, assigned_at)" in partial
     assert "status" in partial and "assigned_at IS NOT NULL" in partial

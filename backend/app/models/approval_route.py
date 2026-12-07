@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import CheckConstraint, ForeignKey, UniqueConstraint
+from sqlalchemy import CheckConstraint, ForeignKey, Index, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -55,6 +55,14 @@ class ApprovalRouteStep(Base):
         CheckConstraint("step_order > 0", name="ck_approval_route_steps_order"),
         CheckConstraint(
             f"role IN ({_values(APPROVER_ROLES)})", name="ck_approval_route_steps_role"
+        ),
+        # Шаг «руководитель» в маршруте один (`FR-APPR-001`, решено заранее). Маршрут без шагов,
+        # только из `hr_admin` и HR первым база не закрывает: это `T-M3-16`.
+        Index(
+            "uq_approval_route_steps_one_manager",
+            "route_id",
+            unique=True,
+            postgresql_where=text("role = 'manager'"),
         ),
     )
 

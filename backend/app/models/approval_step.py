@@ -43,10 +43,18 @@ class ApprovalStep(Base):
         CheckConstraint(
             f"approver_role IN ({_values(APPROVER_ROLES)})", name="ck_approval_steps_role"
         ),
-        # Шаг `hr_admin` адресован роли, а не человеку; у шага `manager` адресат обязателен.
+        # Адресат задан тогда и только тогда, когда шаг `manager`: шаг `hr_admin` адресован роли, и
+        # с адресатом он попал бы через частичный индекс в «На согласовании» постороннего.
         CheckConstraint(
-            "approver_role <> 'manager' OR approver_employee_id IS NOT NULL",
-            name="ck_approval_steps_manager_addressee",
+            "(approver_role = 'manager') = (approver_employee_id IS NOT NULL)",
+            name="ck_approval_steps_addressee_role",
+        ),
+        # Шаг «руководитель» в заявке один (`FR-APPR-001`).
+        Index(
+            "uq_approval_steps_one_manager",
+            "leave_request_id",
+            unique=True,
+            postgresql_where=text("approver_role = 'manager'"),
         ),
         # Кто и когда действовал - вместе; шаг закрыт тогда и только тогда, когда действие записано.
         CheckConstraint(
@@ -73,7 +81,9 @@ class ApprovalStep(Base):
         ),
         # Читатель - «На согласовании» руководителя (T-M3-27): ожидающие ТЕКУЩИЕ шаги адресата,
         # с соединением заявки и фильтром её статуса. Частичный: ожидающих шагов около 3 %.
-        # Измерено в `plan.md` §4: 109 -> 2,2 мс на 400 000 шагов (x50).
+        # Измерено в `plan.md` §4 (PostgreSQL 16.15, синтетика, медиана; воркеры 0 и 2): список
+        # руководителя 26 -> 0,07 и 13 -> 0,04 мс на 400 000 шагов, на 40 000 - 2,5 -> 0,05 мс.
+        # Обслуживает и выборку эскалации, и список HR (выигрыш там меньше).
         Index(
             "ix_approval_steps_pending_approver",
             "approver_employee_id",

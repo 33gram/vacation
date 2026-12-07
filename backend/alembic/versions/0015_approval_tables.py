@@ -19,16 +19,19 @@ Create Date: 2026-12-07
     когда шаг стал ТЕКУЩИМ, задаёт писатель (срок эскалации `FR-APPR-004` - от него);
   - статус шага: `pending`/`approved`/`rejected`; `delegated` НЕТ - писателя у него нет;
   - роль шага хранится в самом шаге (`approver_role`: маршруты - настройки, а не снимки), адресат
-    `approver_employee_id` nullable: шаг `hr_admin` адресован роли, у шага `manager` он обязателен.
+    `approver_employee_id` nullable и задан ТОГДА И ТОЛЬКО ТОГДА, когда роль шага `manager`: шаг
+    `hr_admin` адресован роли (с адресатом он попал бы в «На согласовании» постороннего).
 
 ОГРАНИЧЕНИЯ БАЗЫ (каждое имеет отрицательный контроль прогоном, `tests/modules/approvals`):
   - `approval_routes`: уникальность (`leave_type_id`, `department_id`) с `NULLS NOT DISTINCT`
     (PostgreSQL 15+; на 16.15 измерено: вторая вставка (`NULL`, `NULL`) отвергается; без этого
     `NULL`-ы в уникальном индексе различны, и два маршрута по умолчанию прошли бы молча);
   - `approval_route_steps`: `step_order > 0`, роль из набора, уникальность (`route_id`,
-    `step_order`), удаление маршрута удаляет его шаги (`ON DELETE CASCADE`);
+    `step_order`), шаг `manager` в маршруте один (частичный уникальный индекс), удаление
+    маршрута удаляет его шаги (`ON DELETE CASCADE`);
   - `approval_steps`: `step_order > 0`, наборы `status` и `approver_role`, уникальность
-    (`leave_request_id`, `step_order`); адресат обязателен у шага `manager`; `acted_at` и
+    (`leave_request_id`, `step_order`); шаг `manager` в заявке один (частичный уникальный
+    индекс); адресат задан тогда и только тогда, когда шаг `manager`; `acted_at` и
     `acted_by_account_id` заданы вместе, а `acted_at` задан тогда и только тогда, когда статус не
     `pending`; закрытый шаг был текущим (`assigned_at` задан, `acted_at >= assigned_at`);
     отклонённый шаг несёт непустую причину (`FR-APPR-001`); `comment` не пустая строка;
@@ -38,7 +41,9 @@ Create Date: 2026-12-07
 
 ЧЕГО БАЗА НЕ ВЫРАЖАЕТ (сервис): допустимость переходов статуса шага; что шаг закрывает тот, кому
 положено (адресат, вышестоящий по цепочке, заместитель); что предыдущий шаг закрыт до начала
-следующего; есть ли у маршрута хотя бы один шаг; ПЕРЕСЕЧЕНИЕ делегирований одного руководителя по
+следующего (владелец - `T-M3-22`); есть ли у маршрута хотя бы один шаг, нет ли маршрута только
+из `hr_admin` и стоит ли HR раньше руководителя (`T-M3-16`); РАЗРЫВЫ `step_order` база допускает
+намеренно (следующий шаг - минимальный `pending`); ПЕРЕСЕЧЕНИЕ делегирований одного руководителя по
 датам - запрет сервиса (`T-M3-18`), потому что исключающее ограничение требует расширения
 `btree_gist` (первое в проекте; цена и измерение - `plan.md`), а сторож дрейфа не сверяет
 ограничения типа `x`; граница: без него две одновременные записи могут обе пройти проверку сервиса.
@@ -48,7 +53,9 @@ Create Date: 2026-12-07
 ИНДЕКСЫ (измерено, `plan.md` §4): частичный `ix_approval_steps_pending_approver
 (approver_employee_id, assigned_at) WHERE status = 'pending' AND assigned_at IS NOT NULL` -
 «На согласовании»
-руководителя (`T-M3-27`), 109 -> 2,2 мс на 400 000 шагов; `ix_approval_delegations_delegator_from
+руководителя (`T-M3-27`): 26 -> 0,07 мс на 400 000 шагов (PostgreSQL 16.15, синтетика, без
+параллельных воркеров; с двумя 13 -> 0,04), обслуживает и эскалацию, и список HR;
+`ix_approval_delegations_delegator_from
 (delegator_employee_id, date_from)` - действующее делегирование на дату и проверка пересечения.
 Шаги заявки читает `UNIQUE (leave_request_id, step_order)`. Читать «На согласовании» надо
 соединением с заявкой и фильтром её статуса `pending`: шаги, не ставшие текущими из-за отклонения
@@ -104,6 +111,13 @@ def upgrade() -> None:
         sa.CheckConstraint("step_order > 0", name="ck_approval_route_steps_order"),
         sa.CheckConstraint("role IN ('manager', 'hr_admin')", name="ck_approval_route_steps_role"),
     )
+    op.create_index(
+        "uq_approval_route_steps_one_manager",
+        "approval_route_steps",
+        ["route_id"],
+        unique=True,
+        postgresql_where=sa.text("role = 'manager'"),
+    )
     op.create_table(
         "approval_steps",
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -133,8 +147,8 @@ def upgrade() -> None:
             "approver_role IN ('manager', 'hr_admin')", name="ck_approval_steps_role"
         ),
         sa.CheckConstraint(
-            "approver_role <> 'manager' OR approver_employee_id IS NOT NULL",
-            name="ck_approval_steps_manager_addressee",
+            "(approver_role = 'manager') = (approver_employee_id IS NOT NULL)",
+            name="ck_approval_steps_addressee_role",
         ),
         sa.CheckConstraint(
             "(acted_at IS NULL) = (acted_by_account_id IS NULL)",
@@ -154,6 +168,13 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "comment IS NULL OR comment ~ '\\S'", name="ck_approval_steps_comment_not_blank"
         ),
+    )
+    op.create_index(
+        "uq_approval_steps_one_manager",
+        "approval_steps",
+        ["leave_request_id"],
+        unique=True,
+        postgresql_where=sa.text("approver_role = 'manager'"),
     )
     op.create_index(
         "ix_approval_steps_pending_approver",

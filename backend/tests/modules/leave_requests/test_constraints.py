@@ -21,6 +21,7 @@ from tests.modules.auth.factories import make_account, make_employee
 _seq = itertools.count(1)
 START = datetime.date(2026, 7, 6)
 END = datetime.date(2026, 7, 19)
+WITHDRAWN_AT = datetime.datetime(2026, 7, 7, 9, 30, tzinfo=datetime.UTC)
 
 _COLUMNS = (
     "employee_id",
@@ -39,6 +40,8 @@ _COLUMNS = (
     "related_request_id",
     "related_kind",
     "created_by_account_id",
+    "withdrawn_by_account_id",
+    "withdrawn_at",
 )
 _INSERT = text(
     f"INSERT INTO leave_requests ({', '.join(_COLUMNS)}) "
@@ -84,6 +87,8 @@ def _row(ctx: Context, **overrides: object) -> dict[str, object]:
         "related_request_id": None,
         "related_kind": None,
         "created_by_account_id": ctx.account_id,
+        "withdrawn_by_account_id": None,
+        "withdrawn_at": None,
     }
     row.update(overrides)
     return row
@@ -130,8 +135,14 @@ async def test_status_outside_the_set_is_rejected_and_draft_is_not_in_it(
 @pytest.mark.parametrize("status", ["pending", "approved", "rejected", "cancelled", "superseded"])
 async def test_every_status_of_the_set_is_accepted(db_session, status: str) -> None:
     ctx = await _context(db_session)
+    # `cancelled` - отзыв, он несёт, кто и когда (`ck_leave_requests_withdrawn_*`, `T-M3-04`).
+    withdrawal = (
+        {"withdrawn_by_account_id": ctx.account_id, "withdrawn_at": WITHDRAWN_AT}
+        if status == "cancelled"
+        else {}
+    )
 
-    await _insert(db_session, _row(ctx, status=status))
+    await _insert(db_session, _row(ctx, status=status, **withdrawal))
 
 
 async def test_basis_outside_the_set_is_rejected(db_session) -> None:
@@ -445,6 +456,8 @@ async def test_the_columns_are_exactly_the_decided_ones_no_unit_no_diagnosis(db_
         "related_kind",
         "balance_overrun_confirmed",
         "created_by_account_id",
+        "withdrawn_by_account_id",
+        "withdrawn_at",
         "created_at",
         "updated_at",
     }
@@ -521,3 +534,55 @@ async def test_known_boundary_a_non_breaking_or_zero_width_space_passes_the_not_
         db_session,
         _row(ctx, document_number=invisible, trip_destination=invisible, trip_purpose=invisible),
     )
+
+
+# --- отзыв заявки (T-M3-04, `plan.md` §4, абзац «Согласование», вопрос 3) -------------------
+
+
+async def test_a_withdrawal_names_who_and_when_together(db_session) -> None:
+    ctx = await _context(db_session)
+    both = {"withdrawn_by_account_id": ctx.account_id, "withdrawn_at": WITHDRAWN_AT}
+
+    only_who = await _rejected_by(
+        db_session, _row(ctx, status="cancelled", withdrawn_by_account_id=ctx.account_id)
+    )
+    only_when = await _rejected_by(
+        db_session, _row(ctx, status="cancelled", withdrawn_at=WITHDRAWN_AT)
+    )
+    await _insert(db_session, _row(ctx, status="cancelled", **both))  # вместе - допустимо
+
+    assert "ck_leave_requests_withdrawn_pair" in only_who
+    assert "ck_leave_requests_withdrawn_pair" in only_when
+
+
+async def test_a_withdrawal_exists_exactly_when_the_status_is_cancelled(db_session) -> None:
+    # Отзыв - единственный писатель статуса `cancelled`: статус без отзыва и отзыв без статуса
+    # база отвергает; ложный отказ - любой другой статус без отзыва - принимается (см. тест
+    # `test_every_status_of_the_set_is_accepted`).
+    ctx = await _context(db_session)
+    both = {"withdrawn_by_account_id": ctx.account_id, "withdrawn_at": WITHDRAWN_AT}
+
+    cancelled_without = await _rejected_by(db_session, _row(ctx, status="cancelled"))
+    withdrawn_but_pending = await _rejected_by(db_session, _row(ctx, status="pending", **both))
+    withdrawn_but_superseded = await _rejected_by(
+        db_session, _row(ctx, status="superseded", **both)
+    )
+
+    for message in (cancelled_without, withdrawn_but_pending, withdrawn_but_superseded):
+        assert "ck_leave_requests_withdrawn_status" in message
+
+
+async def test_the_withdrawing_account_must_exist(db_session) -> None:
+    ctx = await _context(db_session)
+
+    message = await _rejected_by(
+        db_session,
+        _row(
+            ctx,
+            status="cancelled",
+            withdrawn_by_account_id=987654321,
+            withdrawn_at=WITHDRAWN_AT,
+        ),
+    )
+
+    assert "leave_requests_withdrawn_by_account_id_fkey" in message

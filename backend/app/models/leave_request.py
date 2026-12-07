@@ -83,6 +83,17 @@ class LeaveRequest(Base):
             name="ck_leave_requests_related_kind",
         ),
         CheckConstraint("end_date >= start_date", name="ck_leave_requests_period"),
+        # Отзыв (`T-M3-04`, `plan.md` §4): кто и когда - вместе, и заданы тогда и только тогда,
+        # когда статус `cancelled` (отзыв автором до согласования - единственный писатель
+        # этого статуса, `T-M3-07`).
+        CheckConstraint(
+            "(withdrawn_by_account_id IS NULL) = (withdrawn_at IS NULL)",
+            name="ck_leave_requests_withdrawn_pair",
+        ),
+        CheckConstraint(
+            "(status = 'cancelled') = (withdrawn_at IS NOT NULL)",
+            name="ck_leave_requests_withdrawn_status",
+        ),
         CheckConstraint("quantity > 0", name="ck_leave_requests_quantity_positive"),
         CheckConstraint(
             "document_date_from IS NULL OR document_date_to IS NULL "
@@ -177,6 +188,14 @@ class LeaveRequest(Base):
     # Кто создал заявку: HR создаёт от имени сотрудника (`FR-SICK-001`), поэтому не то же, что
     # `employee_id`.
     created_by_account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), nullable=False)
+    # Кто и когда ОТОЗВАЛ заявку (`FR-REQ-003`, `FR-APPR-005`: история «создал/отозвал»); создание
+    # - `created_by_account_id`/`created_at`, согласование и отклонение - `approval_steps`.
+    withdrawn_by_account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("accounts.id"), nullable=True
+    )
+    withdrawn_at: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

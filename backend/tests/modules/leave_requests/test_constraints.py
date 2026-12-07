@@ -470,3 +470,36 @@ async def test_the_two_measured_indexes_exist_and_nothing_else_is_indexed(db_ses
     assert "(employee_id, start_date)" in indexes["ix_leave_requests_employee_start"]
     partial = indexes["ix_leave_requests_related_request"]
     assert "(related_request_id)" in partial and "related_request_id IS NOT NULL" in partial
+
+
+async def test_known_boundary_a_cycle_of_related_requests_is_accepted_by_the_database(
+    db_session,
+) -> None:
+    # ГРАНИЦА (проверка PR #209, измерено): `ck_leave_requests_not_self_related` ловит только
+    # ссылку на себя; цикл A -> B -> A база ПРИНИМАЕТ - `CHECK` цикла не видит, а триггеров в
+    # проекте нет (`T-M1-62`). Как с `manager_id` (`T-M1-11`), цикл ловит сервис при создании
+    # связанной заявки либо предел длины обхода у читателя (условие в `T-M3-07`/`T-M3-08`/
+    # `T-M3-11`). Тест закрепляет ПОВЕДЕНИЕ базы: если появится ограничение или триггер, он
+    # покраснеет и границу в отметке `T-M3-01` придётся пересмотреть.
+    ctx = await _context(db_session)
+    first = await _insert(db_session, _row(ctx, status="approved"))
+    second = await _insert(
+        db_session, _row(ctx, related_request_id=first, related_kind="transfer")
+    )
+
+    await db_session.execute(
+        text(
+            "UPDATE leave_requests SET related_request_id = :second, related_kind = 'transfer' "
+            "WHERE id = :first"
+        ),
+        {"first": first, "second": second},
+    )
+
+    links = {
+        row.id: row.related_request_id
+        for row in await db_session.execute(
+            text("SELECT id, related_request_id FROM leave_requests WHERE id IN (:a, :b)"),
+            {"a": first, "b": second},
+        )
+    }
+    assert links == {first: second, second: first}

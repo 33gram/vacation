@@ -53,6 +53,12 @@ class ApprovalRouteNotFoundError(Exception):
     не проходит: заявка не должна обойтись без согласования."""
 
 
+class ApprovalRouteAmbiguousError(Exception):
+    """Две строки одной ступени конкретности: повреждён ключ маршрутов. Единственность ступени
+    держит `uq_approval_routes_key` (`UNIQUE ... NULLS NOT DISTINCT`, `0015`); если ограничение
+    снято или обойдено, выбирать произвольную строку нельзя - отказ громкий."""
+
+
 class ApprovalRouteInvalidError(ValueError):
     """Маршрут нарушает форму, которую база не держит (`validate_route_roles`)."""
 
@@ -115,9 +121,13 @@ async def resolve_route(
         (ApprovalRoute.department_id.is_not(None), 2),
         else_=3,
     )
-    route = (
+    # Единственность ступени держит `uq_approval_routes_key` (`NULLS NOT DISTINCT`): на одну ступень
+    # подходит не более одной строки, поэтому вторичного ключа сортировки нет. Берутся ДВЕ строки,
+    # чтобы нарушение ключа было отказом, а не случайным выбором (без индекса порядок равных по
+    # рангу строк определяет случай, измерено ревью PR #211).
+    candidates = (
         await session.execute(
-            select(ApprovalRoute)
+            select(ApprovalRoute, rank)
             .where(
                 or_(
                     ApprovalRoute.leave_type_id.is_(None),
@@ -129,14 +139,22 @@ async def resolve_route(
                 ),
             )
             .order_by(rank)
-            .limit(1)
+            .limit(2)
         )
-    ).scalar_one_or_none()
-    if route is None:
+    ).all()
+    if not candidates:
+        where = "без подразделения" if department_id is None else f"подразделения {department_id}"
         raise ApprovalRouteNotFoundError(
-            f"Не найден маршрут согласования для вида {leave_type_id} и подразделения "
-            f"{department_id}; создайте маршрут по умолчанию"
+            f"Для вида отсутствия {leave_type_id} и {where} не найден ни один маршрут "
+            "согласования, в том числе маршрут по умолчанию (настройка маршрутов повреждена или "
+            "маршрут по умолчанию удалён)"
         )
+    if len(candidates) == 2 and candidates[0][1] == candidates[1][1]:
+        raise ApprovalRouteAmbiguousError(
+            f"Для вида отсутствия {leave_type_id} подходят два маршрута одной ступени "
+            f"({candidates[0][0].id} и {candidates[1][0].id}): повреждён ключ маршрутов"
+        )
+    route = candidates[0][0]
     roles = tuple(
         (
             await session.execute(

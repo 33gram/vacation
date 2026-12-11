@@ -11,7 +11,7 @@ import datetime
 import itertools
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.approval_route import (
@@ -28,6 +28,7 @@ from app.modules.approvals.routing import (
     MATCH_DEPARTMENT_ONLY,
     MATCH_EXACT,
     MATCH_TYPE_ONLY,
+    ApprovalRouteAmbiguousError,
     ApprovalRouteInvalidError,
     ApprovalRouteNotFoundError,
     EmployeeNotFoundError,
@@ -215,6 +216,59 @@ async def test_without_a_matching_route_the_refusal_is_loud(db_session) -> None:
     assert "маршрут по умолчанию" in str(excinfo.value)
 
 
+async def test_the_refusal_text_says_without_a_department_not_none(db_session) -> None:
+    kind = await _type_id(db_session, "annual_paid")
+
+    with pytest.raises(ApprovalRouteNotFoundError) as excinfo:
+        await resolve_route(db_session, leave_type_id=kind, department_id=None)
+
+    assert "без подразделения" in str(excinfo.value)
+    assert "None" not in str(excinfo.value)
+
+
+async def _drop_the_route_key(session: AsyncSession) -> None:
+    # DDL PostgreSQL транзакционен: снятие ограничения откатывается вместе с транзакцией теста.
+    await session.execute(
+        text("ALTER TABLE approval_routes DROP CONSTRAINT uq_approval_routes_key")
+    )
+
+
+@pytest.mark.parametrize("rank", ["exact", "default"])
+async def test_two_rows_of_one_rank_are_a_loud_refusal_not_an_arbitrary_pick(
+    db_session, rank: str
+) -> None:
+    # Единственность ступени держит `uq_approval_routes_key`; после его снятия две строки одной
+    # ступени - повреждённый ключ, и выбор отказывает, а не берёт строку с меньшим `id`.
+    kind = await _type_id(db_session, "annual_paid")
+    department = await make_department(db_session, name="Отдел")
+    await _drop_the_route_key(db_session)
+    key = (kind, department.id) if rank == "exact" else (None, None)
+    await _route(db_session, leave_type_id=key[0], department_id=key[1])
+    await _route(db_session, leave_type_id=key[0], department_id=key[1], roles=HR_ONLY)
+
+    with pytest.raises(ApprovalRouteAmbiguousError) as excinfo:
+        await resolve_route(db_session, leave_type_id=kind, department_id=department.id)
+
+    assert "повреждён ключ" in str(excinfo.value)
+
+
+async def test_a_duplicate_of_a_lower_rank_does_not_disturb_a_more_specific_route(
+    db_session,
+) -> None:
+    # Дубль на нижней ступени виден только тому, чей выбор до неё доходит: ступени сравниваются
+    # у двух лучших строк. Граница названа в `plan.md` §4 v1.42, а не скрыта.
+    kind = await _type_id(db_session, "annual_paid")
+    department = await make_department(db_session, name="Отдел")
+    await _drop_the_route_key(db_session)
+    exact = await _route(db_session, leave_type_id=kind, department_id=department.id)
+    await _route(db_session)
+    await _route(db_session, roles=HR_ONLY)
+
+    resolved = await resolve_route(db_session, leave_type_id=kind, department_id=department.id)
+
+    assert resolved.route_id == exact.id
+
+
 # --- проверки формы маршрута, которых база не держит ----------------------------------------
 
 
@@ -394,6 +448,28 @@ async def test_the_addressee_is_the_manager_of_the_requests_employee_not_of_its_
     steps = await _steps(db_session, request.id)
 
     assert steps[0].approver_employee_id == manager.id
+
+
+async def test_a_broken_route_at_the_entry_point_writes_no_step_and_is_not_replaced(
+    db_session,
+) -> None:
+    # Обещание «громкий отказ, ни одной строки» держится на точке входа, которую зовут писатели
+    # заявки, а не только в `resolve_route`: испорченная настройка (`[manager]` без HR) не
+    # заменяется здоровым маршрутом по умолчанию.
+    kind = await _type_id(db_session, "annual_paid")
+    department = await make_department(db_session, name="Отдел")
+    await _route(db_session)  # здоровое умолчание
+    await _route(
+        db_session, leave_type_id=kind, department_id=department.id, roles=(ROLE_MANAGER,)
+    )
+    employee, _ = await _employee_with_manager(db_session, department_id=department.id)
+    request = await _request(db_session, employee_id=employee.id, leave_type_id=kind)
+
+    with pytest.raises(ApprovalRouteInvalidError):
+        await create_approval_steps(db_session, request, now=NOW)
+
+    count = await db_session.scalar(select(func.count()).select_from(ApprovalStep))
+    assert count == 0
 
 
 async def test_without_a_route_no_step_is_written(db_session) -> None:

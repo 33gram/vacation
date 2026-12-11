@@ -20,6 +20,21 @@ from sqlalchemy.exc import IntegrityError
 from tests.modules.auth.factories import make_account, make_department, make_employee
 
 _seq = itertools.count(1)
+
+
+@pytest.fixture(autouse=True)
+async def _without_the_seeded_default_route(db_session) -> None:
+    """Миграция `0017` сеет маршрут по умолчанию (`T-M3-16`); тесты ограничений сами заводят ключи,
+    в том числе (`NULL`, `NULL`), поэтому в транзакции теста (она откатывается) сид убирается."""
+    await db_session.execute(
+        text(
+            "DELETE FROM approval_route_steps WHERE route_id IN "
+            "(SELECT id FROM approval_routes WHERE leave_type_id IS NULL AND department_id IS NULL)"
+        )
+    )
+    await db_session.execute(
+        text("DELETE FROM approval_routes WHERE leave_type_id IS NULL AND department_id IS NULL")
+    )
 START = datetime.date(2026, 7, 6)
 END = datetime.date(2026, 7, 19)
 ASSIGNED = datetime.datetime(2026, 7, 6, 9, 0, tzinfo=datetime.UTC)

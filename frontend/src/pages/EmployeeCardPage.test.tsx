@@ -659,6 +659,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
           balance: "4.00",
           total_balance: total,
           forecast_accrual: null,
+          reserved_by_requests: "0.00",
           history: [
             {
               id: 11,

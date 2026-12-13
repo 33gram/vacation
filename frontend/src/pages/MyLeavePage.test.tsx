@@ -472,6 +472,78 @@ describe("my leave (T-M2-13, FR-BAL-002)", () => {
   });
 });
 
+describe("reserved by requests (T-M3-05, requirements §13 п. 50, ui.md §6)", () => {
+  const LABEL = "Зарезервировано заявками";
+
+  async function renderWith(body: ReturnType<typeof balancesResponse>) {
+    mockBackend({ role: "employee" }, () => ({ status: 200, body }));
+    renderApp("/my-leave");
+    return screen.findByLabelText("Ежегодный оплачиваемый отпуск");
+  }
+
+  it("shows the value the server sent in the block of the kind, as sent, without arithmetic", async () => {
+    // Числа нарочно не сходятся с остатком: клиент не вычитает резерв из остатка.
+    const block = await renderWith(
+      balancesResponse([
+        leaveTypeBalanceResponse({ balance: "30.00", total_balance: "30.00", reserved_by_requests: "28.00" }),
+      ]),
+    );
+
+    const item = within(block).getByText(LABEL).closest(".ant-descriptions-item");
+    expect(item).toHaveTextContent("28 кал. дн.");
+    expect(within(block).getAllByText("30 кал. дн.").length).toBeGreaterThan(0);
+  });
+
+  it("shows zero as a value, not as a missing row", async () => {
+    const block = await renderWith(
+      balancesResponse([leaveTypeBalanceResponse({ reserved_by_requests: "0.00" })]),
+    );
+
+    expect(within(block).getByText(LABEL).closest(".ant-descriptions-item")).toHaveTextContent("0");
+  });
+
+  it("has no row when the server did not send the field (an older server)", async () => {
+    const one = leaveTypeBalanceResponse();
+    delete (one as { reserved_by_requests?: string }).reserved_by_requests;
+    const block = await renderWith(balancesResponse([one]));
+
+    expect(within(block).queryByText(LABEL)).not.toBeInTheDocument();
+  });
+
+  it("does not mark the value as a forecast and does not depend on the date of the view", async () => {
+    const block = await renderWith(
+      balancesResponse(
+        [leaveTypeBalanceResponse({ forecast_accrual: "9.99", reserved_by_requests: "5.00" })],
+        { as_of: "2026-12-31", is_forecast: true },
+      ),
+    );
+
+    expect(within(block).getByText(LABEL)).toBeInTheDocument();
+    expect(within(block).queryByText(`${LABEL} (прогноз)`)).not.toBeInTheDocument();
+  });
+
+  it("shows the row in the block of every kind", async () => {
+    mockBackend({ role: "employee" }, () => ({
+      status: 200,
+      body: balancesResponse([
+        leaveTypeBalanceResponse({ reserved_by_requests: "3.00" }),
+        leaveTypeBalanceResponse({
+          leave_type_id: 2,
+          code: "time_off",
+          name: "Отгул",
+          reserved_by_requests: "1.00",
+        }),
+      ]),
+    }));
+    renderApp("/my-leave");
+    const main = await screen.findByLabelText("Ежегодный оплачиваемый отпуск");
+    const other = screen.getByLabelText("Отгул");
+
+    expect(within(main).getByText(LABEL).closest(".ant-descriptions-item")).toHaveTextContent("3 кал. дн.");
+    expect(within(other).getByText(LABEL).closest(".ant-descriptions-item")).toHaveTextContent("1 кал. дн.");
+  });
+});
+
 describe("self-service follows the employee card, not the role (requirements §7, §13 п. 22)", () => {
   it.each(["employee", "hr_admin", "accountant", "system_admin"])(
     "shows the «Мой отпуск» menu item to %s WITH a card",
@@ -739,7 +811,7 @@ describe("balance on a date (T-M2-31, BR-8)", () => {
   });
 
   describe("forecast on a future date (T-M2-33, FR-BAL-002/2, ui.md §6)", () => {
-    it("says in words: not in the journal, only accrual, requests and planned leave not counted, the journal date", async () => {
+    it("says in words: not in the journal, only accrual, the days of requests shown apart and not subtracted, planned leave not counted, the journal date", async () => {
       mockBackend({ role: "employee" }, serverAt("2026-10-26"));
       renderApp("/my-leave");
       await screen.findByLabelText("Ежегодный оплачиваемый отпуск");
@@ -749,7 +821,8 @@ describe("balance on a date (T-M2-31, BR-8)", () => {
 
       await screen.findByText(FORECAST_CAPTION);
       expect(screen.getByText(/только начисление по действующим правилам/)).toBeInTheDocument();
-      expect(screen.getByText(/заявки и запланированные отпуска не учтены/)).toBeInTheDocument();
+      expect(screen.getByText(/дни заявок на согласовании показаны отдельно/)).toBeInTheDocument();
+      expect(screen.getByText(/из остатка не вычтены; запланированные отпуска не учтены/)).toBeInTheDocument();
       expect(screen.getByText(/записаны по 26\.10\.2026 включительно/)).toBeInTheDocument();
       expect(screen.getByText("Прогноз остатка на 31.12.2026")).toBeInTheDocument();
     });

@@ -57,6 +57,7 @@ from app.modules.balances.service import (
 )
 from app.modules.business_rules.business_day import business_today, business_zone
 from app.modules.employees import employee_service
+from app.modules.requests.reservation import reserved_quantity
 from app.schemas.balance import (
     AccrualYearOut,
     BalanceAdjustOut,
@@ -81,7 +82,8 @@ async def get_employee_balances(
         description=(
             "Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не "
             "меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ "
-            "(FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи, заявки и "
+            "(FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи; дни заявок "
+            "на согласовании в числах не вычтены, а показаны отдельно (reserved_by_requests), "
             "запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного "
             "дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, "
             "capped_at_termination=true)."
@@ -212,6 +214,9 @@ async def get_employee_balances(
                 balance=balance,
                 total_balance=total_balance,
                 forecast_accrual=added,
+                reserved_by_requests=await reserved_quantity(
+                    session, employee_id, leave_type.id
+                ),
                 history=[
                     BalanceEntryOut(
                         id=e.id,

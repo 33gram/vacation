@@ -932,6 +932,8 @@ export interface components {
             total_balance: string;
             /** Forecast Accrual */
             forecast_accrual: string | null;
+            /** Reserved By Requests */
+            reserved_by_requests: string;
             /** History */
             history: components["schemas"]["BalanceEntryOut"][];
             /** Accrual Years */
@@ -1451,7 +1453,7 @@ export interface operations {
     get_employee_balances_api_employees__employee_id__balances_get: {
         parameters: {
             query?: {
-                /** @description Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ (FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи, заявки и запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, capped_at_termination=true). */
+                /** @description Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ (FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи; дни заявок на согласовании в числах не вычтены, а показаны отдельно (reserved_by_requests), запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, capped_at_termination=true). */
                 as_of?: string | null;
             };
             header?: never;

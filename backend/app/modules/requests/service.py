@@ -1,0 +1,228 @@
+"""Сервис создания заявки на отсутствие (T-M3-05, `FR-REQ-001`; правила - `plan.md` §4 v1.44).
+
+Что делает: проверяет вид и сотрудника, считает количество (`calendar/day_count.py`) или берёт
+введённое для часового вида, проверяет остаток С УЧЁТОМ заявок на согласовании
+(`reservation.reserved_quantity`), записывает заявку в статусе `pending` и создаёт шаги маршрута
+(`approvals/routing.create_approval_steps`) - заявка и шаги в одной вложенной транзакции:
+отказ маршрута не оставляет ни заявки, ни шагов, даже если вызывающий потом сделает `commit`.
+
+Транзакция и `commit` - на вызывающем (эндпоинт `T-M3-21`): проверка остатка ПИШЕТ в журнал
+(ленивое начисление `accrue_before_read`, `T-M2-19`) и берёт замок строки сотрудника, поэтому две
+одновременные подачи одного сотрудника сериализуются до `commit` первой.
+
+Тексты отказов - без префикса поля: префикс и код ответа назначает эндпоинт (`T-M3-21`), а
+сторож `test_field_error_prefixes_guard` требует префикс одновременно в `app/**` и в клиентском
+перечне.
+
+ГРАНИЦЫ (названы в `plan.md` §4 и в отметке `T-M3-05`): разделение на части (`T-M3-06`), перенос
+(`T-M3-08`), отзыв (`T-M3-07`), отгул на часть смены (`T-M3-14`), подтверждение HR для отпуска
+авансом (`FR-BAL-001/3`, `T-M3-35`), списание `usage` при согласовании (`T-M3-34`), обязательный
+номер ЭЛН при регистрации больничного (`FR-SICK-001`, `T-M3-10`), блокировка финального
+согласования без реквизитов документа (`FR-REQ-005`, `T-M3-09`/`T-M3-22`).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import re
+from decimal import Decimal
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.time_utils import utcnow
+from app.models.approval_step import ApprovalStep
+from app.models.employee import Employee
+from app.models.leave_request import COMPENSATION_BASES, PENDING, LeaveRequest
+from app.models.leave_type import LeaveType
+from app.modules.approvals.routing import create_approval_steps
+from app.modules.balances.service import accrue_before_read, get_total_balance
+from app.modules.business_rules.business_day import business_today, business_zone
+from app.modules.calendar.day_count import count_leave_days
+from app.modules.requests.reservation import reserved_quantity
+from app.schemas.leave_request import LeaveRequestCreate
+
+# Коды видов, у которых сервис требует поля (`CHECK` базы кода вида не видит). Код вида - часть
+# контракта (миграции `0006`, `0013`).
+TIME_OFF_CODES = ("time_off", "time_off_hours")  # отгул: основание обязательно (`FR-DAYOFF-001`)
+BUSINESS_TRIP_CODE = "business_trip"  # командировка: место и цель обязательны (`FR-DAYOFF-002`)
+
+_EDGES = re.compile(r"^[\s\u200b]+|[\s\u200b]+$")
+
+
+class LeaveRequestError(ValueError):
+    """Заявку нельзя подать; текст - причина, без префикса поля."""
+
+
+class BalanceOverrunNotConfirmedError(Exception):
+    """Превышение остатка без явного подтверждения. Это ПРЕДУПРЕЖДЕНИЕ (`FR-REQ-001`,
+    `requirements.md` §13 п. 49): блокировки нет, подача проходит с `confirm_balance_overrun`.
+    Числа - для текста предупреждения у слоя эндпоинта и формы."""
+
+    def __init__(self, *, requested: Decimal, available: Decimal, unit: str) -> None:
+        self.requested = requested
+        self.available = available
+        self.unit = unit
+        super().__init__(
+            f"Запрошено {requested}, доступно {available} (остаток по виду за вычетом заявок на "
+            "согласовании): подтвердите превышение остатка явно"
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class CreatedLeaveRequest:
+    request: LeaveRequest
+    steps: list[ApprovalStep]
+
+
+def normalize_text(value: str | None, *, what: str) -> str | None:
+    """Обрезка пробельных символов и пробела нулевой ширины (U+200B) по краям; неразрывный пробел
+    (U+00A0) Python считает пробельным. Пустое после нормализации - отказ: `CHECK` базы эти два
+    символа не ловит (измерено, PR #209). `None` остаётся `None`."""
+    if value is None:
+        return None
+    cleaned = _EDGES.sub("", value)
+    if not cleaned:
+        raise LeaveRequestError(f"{what}: значение пустое")
+    return cleaned
+
+
+async def create_leave_request(
+    session: AsyncSession,
+    payload: LeaveRequestCreate,
+    *,
+    actor_account_id: int,
+    now: datetime.datetime | None = None,
+) -> CreatedLeaveRequest:
+    employee = await session.get(Employee, payload.employee_id)
+    if employee is None:
+        raise LeaveRequestError("Сотрудник не найден")
+    if employee.employment_status == "terminated":
+        # `FR-EMP-004/1`: подача новых заявок от имени уволенного блокируется.
+        raise LeaveRequestError("Сотрудник уволен: подача новых заявок от его имени закрыта")
+    leave_type = await session.get(LeaveType, payload.leave_type_id)
+    if leave_type is None:
+        raise LeaveRequestError("Вид отсутствия не найден")
+    if not leave_type.is_active:
+        raise LeaveRequestError("Вид отсутствия выведен из обращения: подача заявок закрыта")
+    if payload.end_date < payload.start_date:
+        raise LeaveRequestError("Дата окончания раньше даты начала")
+
+    fields = _validated_fields(payload, leave_type)
+    quantity = await _quantity(session, payload, leave_type)
+    overrun = await _check_balance(session, employee, leave_type, quantity, payload)
+
+    request = LeaveRequest(
+        employee_id=employee.id,
+        leave_type_id=leave_type.id,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        quantity=quantity,
+        status=PENDING,
+        created_by_account_id=actor_account_id,
+        balance_overrun_confirmed=overrun,
+        **fields,
+    )
+    # Вложенная транзакция: отказ маршрута откатывает и заявку, и шаги, что бы ни сделал
+    # вызывающий дальше (ошибки маршрута не глотаются - подача отказывает целиком).
+    async with session.begin_nested():
+        session.add(request)
+        await session.flush()
+        steps = await create_approval_steps(session, request, now=now or utcnow())
+    return CreatedLeaveRequest(request=request, steps=steps)
+
+
+def _validated_fields(payload: LeaveRequestCreate, leave_type: LeaveType) -> dict[str, object]:
+    """Поля, зависящие от вида: нормализация и обязательность; поле, чужое для вида, - отказ."""
+    code = leave_type.code
+    is_time_off = code in TIME_OFF_CODES
+    is_trip = code == BUSINESS_TRIP_CODE
+    if is_time_off:
+        if payload.basis is None:
+            raise LeaveRequestError("Для отгула нужно указать основание")
+    elif payload.basis is not None or payload.worked_date is not None:
+        raise LeaveRequestError("Основание и дата отработанного дня указываются только для отгула")
+    if payload.worked_date is not None and payload.basis not in COMPENSATION_BASES:
+        raise LeaveRequestError(
+            "Дата отработанного дня указывается только при основании-компенсации"
+        )
+    destination = normalize_text(payload.trip_destination, what="Место командировки")
+    purpose = normalize_text(payload.trip_purpose, what="Цель командировки")
+    if is_trip:
+        if destination is None or purpose is None:
+            raise LeaveRequestError("Для командировки нужно указать место и цель")
+    elif destination is not None or purpose is not None:
+        raise LeaveRequestError("Место и цель указываются только для командировки")
+    number = normalize_text(payload.document_number, what="Номер документа")
+    has_document_fields = (
+        number is not None
+        or payload.document_date_from is not None
+        or payload.document_date_to is not None
+    )
+    if has_document_fields and not leave_type.requires_document:
+        raise LeaveRequestError("Реквизиты документа указываются только для вида с документом")
+    if (
+        payload.document_date_from is not None
+        and payload.document_date_to is not None
+        and payload.document_date_to < payload.document_date_from
+    ):
+        raise LeaveRequestError("Дата окончания документа раньше даты начала")
+    return {
+        "basis": payload.basis,
+        "worked_date": payload.worked_date,
+        "trip_destination": destination,
+        "trip_purpose": purpose,
+        "document_number": number,
+        "document_date_from": payload.document_date_from,
+        "document_date_to": payload.document_date_to,
+    }
+
+
+async def _quantity(
+    session: AsyncSession, payload: LeaveRequestCreate, leave_type: LeaveType
+) -> Decimal:
+    """Количество: для вида в часах ВВОДИТ человек (`FR-DAYOFF-001`), для видов в днях - считает
+    Система по датам и календарю (`calendar/day_count.py`); введённое количество у вида в днях
+    отклоняется, а не игнорируется молча."""
+    if leave_type.unit == "hours":
+        if payload.quantity is None or payload.quantity <= 0:
+            raise LeaveRequestError("Для вида в часах нужно указать количество часов больше нуля")
+        return payload.quantity
+    if payload.quantity is not None:
+        raise LeaveRequestError("Для вида в днях количество считает Система по датам периода")
+    days = await count_leave_days(
+        session, payload.start_date, payload.end_date, leave_type.counted_non_working_days
+    )
+    if days <= 0:
+        raise LeaveRequestError("В период не входит ни одного дня, который считается отсутствием")
+    return Decimal(days)
+
+
+async def _check_balance(
+    session: AsyncSession,
+    employee: Employee,
+    leave_type: LeaveType,
+    quantity: Decimal,
+    payload: LeaveRequestCreate,
+) -> bool:
+    """Проверка остатка; результат - значение `balance_overrun_confirmed`. Порядок обязателен
+    (`T-M2-19`): ленивое начисление на СЕГОДНЯШНИЙ бизнес-день, затем чтение. Сравнение - по виду
+    в целом (отнесение дней к рабочим годам - `T-M3-34`/`T-M3-36`, ВЫБРАННОЕ толкование
+    «остаток по данному виду»). Доступно = остаток минус дни заявок на согласовании. Превышение
+    без подтверждения - `BalanceOverrunNotConfirmedError`; блокировки нет ни для одного вида. По
+    видам без `balance_tracked` проверки нет вовсе."""
+    if not leave_type.balance_tracked:
+        return False
+    zone = await business_zone(session)
+    today = await business_today(session, zone=zone)
+    await accrue_before_read(session, employee_id=employee.id, as_of=today, zone=zone)
+    balance = await get_total_balance(session, employee.id, leave_type.id, as_of=today)
+    reserved = await reserved_quantity(session, employee.id, leave_type.id)
+    available = balance - reserved
+    if quantity <= available:
+        return False
+    if not payload.confirm_balance_overrun:
+        raise BalanceOverrunNotConfirmedError(
+            requested=quantity, available=available, unit=leave_type.unit
+        )
+    return True

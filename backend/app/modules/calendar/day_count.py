@@ -1,0 +1,113 @@
+"""Подсчёт количества дней отсутствия по производственному календарю (T-M3-05, `FR-REQ-001`).
+
+ЧИСТАЯ арифметика (`count_days`: без сессии, без `float`, на входе даты и словарь типов дней) плюс
+читатель (`load_day_types`) и их связка (`count_leave_days`). Правило - по
+`leave_types.counted_non_working_days` (раздел 6 требований):
+- `all` - в количество входят ВСЕ календарные дни периода; календарь не читается и не нужен;
+- `weekends_only` - выходные входят, праздничные нет (ст. 120 ТК РФ, ежегодные отпуска);
+- `none` - только рабочие дни.
+Период через границу года считается по обоим годам. Единицу вида (`unit`) функция не знает: для
+часового вида количество вводит человек (`FR-DAYOFF-001`) и из дат не выводится - вызывающий
+сюда не обращается.
+
+ГРОМКИЙ ОТКАЗ при незагруженном календаре (`plan.md` §4, v1.44): год без единой записи
+(`ProductionCalendarNotLoadedError`) и дата периода, которой нет в загруженном году
+(`ProductionCalendarGapError`), - отказ, а не подсчёт по дням недели: он соврал бы на праздниках,
+и неверное количество потом списывается с остатка. Календарь читается через существующий
+`production_calendar_service.get_year` (второго читателя таблицы нет).
+"""
+
+from __future__ import annotations
+
+import datetime
+from collections.abc import Mapping
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.modules.admin.production_calendar_service import get_year
+
+COUNT_ALL = "all"
+COUNT_WEEKENDS_ONLY = "weekends_only"
+COUNT_NONE = "none"
+
+DAY_WORKING = "working"
+DAY_WEEKEND = "weekend"
+DAY_HOLIDAY = "holiday"
+
+
+class ProductionCalendarNotLoadedError(Exception):
+    """В производственном календаре нет ни одной записи на год периода."""
+
+    def __init__(self, year: int) -> None:
+        self.year = year
+        super().__init__(f"Производственный календарь на {year} год не загружен")
+
+
+class ProductionCalendarGapError(Exception):
+    """Год загружен, но в нём нет даты периода (календарь загружен неполно)."""
+
+    def __init__(self, date: datetime.date) -> None:
+        self.date = date
+        super().__init__(f"В производственном календаре нет даты {date:%d.%m.%Y}")
+
+
+def count_days(
+    start: datetime.date,
+    end: datetime.date,
+    counted_non_working_days: str,
+    day_types: Mapping[datetime.date, str] | None = None,
+) -> int:
+    """Количество дней периода [start, end] включительно по правилу вида. `day_types` - тип каждого
+    дня периода; для `all` не нужен. Нет даты периода в `day_types` -
+    `ProductionCalendarGapError`."""
+    if end < start:
+        raise ValueError("Дата окончания раньше даты начала")
+    total = (end - start).days + 1
+    if counted_non_working_days == COUNT_ALL:
+        return total
+    if counted_non_working_days not in (COUNT_WEEKENDS_ONLY, COUNT_NONE):
+        raise ValueError(f"Неизвестное правило подсчёта: {counted_non_working_days!r}")
+    if day_types is None:
+        day_types = {}
+    counted = 0
+    for offset in range(total):
+        day = start + datetime.timedelta(days=offset)
+        day_type = day_types.get(day)
+        if day_type is None:
+            raise ProductionCalendarGapError(day)
+        if day_type == DAY_WORKING:
+            counted += 1
+        elif day_type == DAY_WEEKEND and counted_non_working_days == COUNT_WEEKENDS_ONLY:
+            counted += 1
+    return counted
+
+
+async def load_day_types(
+    session: AsyncSession, start: datetime.date, end: datetime.date
+) -> dict[datetime.date, str]:
+    """Типы дней периода из производственного календаря, по каждому году периода. Год без записей -
+    `ProductionCalendarNotLoadedError`. Даты, которых в загруженном году нет, в словарь не попадают
+    (их назовёт `count_days`)."""
+    result: dict[datetime.date, str] = {}
+    for year in range(start.year, end.year + 1):
+        rows = await get_year(session, year)
+        if not rows:
+            raise ProductionCalendarNotLoadedError(year)
+        for row in rows:
+            if start <= row.date <= end:
+                result[row.date] = row.day_type
+    return result
+
+
+async def count_leave_days(
+    session: AsyncSession,
+    start: datetime.date,
+    end: datetime.date,
+    counted_non_working_days: str,
+) -> int:
+    """Количество дней периода по правилу вида: календарь читается, только если правило его
+    требует (не `all`)."""
+    if counted_non_working_days == COUNT_ALL:
+        return count_days(start, end, COUNT_ALL)
+    day_types = await load_day_types(session, start, end)
+    return count_days(start, end, counted_non_working_days, day_types)

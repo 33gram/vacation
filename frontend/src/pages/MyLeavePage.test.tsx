@@ -499,7 +499,9 @@ describe("reserved by requests (T-M3-05, requirements §13 п. 50, ui.md §6)", 
       balancesResponse([leaveTypeBalanceResponse({ reserved_by_requests: "0.00" })]),
     );
 
-    expect(within(block).getByText(LABEL).closest(".ant-descriptions-item")).toHaveTextContent("0");
+    expect(within(block).getByText(LABEL).closest(".ant-descriptions-item")).toHaveTextContent("0 кал. дн.");
+    // Подходит под тот же шаблон, что считает сквозной сценарий (`e2e/ldap-login.spec.ts`).
+    expect(within(block).getAllByText(/^\d+(,\d+)? кал\. дн\.$/)).toHaveLength(3);
   });
 
   it("has no row when the server did not send the field (an older server)", async () => {

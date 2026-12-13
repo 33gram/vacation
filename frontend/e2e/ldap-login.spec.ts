@@ -66,7 +66,10 @@ test("logs in via LDAP, and the admin sees the matching employee card", async ({
   await expect(page.getByRole("heading", { name: "Мой отпуск" })).toBeVisible();
   const mainLeave = page.getByLabel("Основной оплачиваемый отпуск");
   await expect(mainLeave.getByText("Остаток за текущий рабочий год")).toBeVisible();
-  await expect(mainLeave.getByText(/^\d+(,\d+)? кал\. дн\.$/)).toHaveCount(2);
+  // Три числа: остаток года, сумма по всем годам и «Зарезервировано заявками» (`T-M3-05`, у
+  // нового сотрудника без заявок - ноль, он тоже подходит под регэксп). До `T-M3-05` их было два.
+  await expect(mainLeave.getByText("Зарезервировано заявками")).toBeVisible();
+  await expect(mainLeave.getByText(/^\d+(,\d+)? кал\. дн\.$/)).toHaveCount(3);
 
   await page.getByRole("button", { name: "Выйти" }).click();
   await expect(page).toHaveURL(/\/login$/);

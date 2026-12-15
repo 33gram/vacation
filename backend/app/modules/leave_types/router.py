@@ -43,7 +43,7 @@ async def get_leave_types(
     "",
     response_model=LeaveTypeOut,
     status_code=status.HTTP_201_CREATED,
-    responses=error_responses(409),
+    responses=error_responses(400, 409),
 )
 async def create_leave_type(
     payload: LeaveTypeCreate,
@@ -54,6 +54,8 @@ async def create_leave_type(
         leave_type = await service.create_leave_type(session, payload)
     except service.LeaveTypeCodeConflictError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except service.ApprovalRequiredError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     return LeaveTypeOut.model_validate(leave_type)
 
 
@@ -72,7 +74,11 @@ async def update_leave_type(
         leave_type = await service.update_leave_type(session, leave_type_id, payload)
     except service.LeaveTypeNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
-    except (service.LeaveTypeCodeImmutableError, service.MainLeaveTypeProtectedError) as exc:
+    except (
+        service.LeaveTypeCodeImmutableError,
+        service.MainLeaveTypeProtectedError,
+        service.ApprovalRequiredError,
+    ) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     except service.LeaveTypeHasEventsError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc

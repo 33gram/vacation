@@ -121,6 +121,7 @@ export function leaveTypeBalanceResponse(
     balance: "18.67",
     total_balance: "18.67",
     forecast_accrual: null,
+    reserved_by_requests: "0.00",
     history: [balanceEntryResponse({ entry_type: "manual_adjustment" })],
     accrual_years: [],
     ...overrides,

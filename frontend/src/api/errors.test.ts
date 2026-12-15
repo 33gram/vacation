@@ -142,7 +142,7 @@ describe("prefixedMessages and fieldError (T-M2-27)", () => {
   });
 
   it("FIELD_ERROR_PREFIXES is the guard's list, not a form's: it holds every backend prefix", () => {
-    expect(FIELD_ERROR_PREFIXES).toEqual(expect.arrayContaining(["email", "head_employee_id", "code", "is_active"]));
+    expect(FIELD_ERROR_PREFIXES).toEqual(expect.arrayContaining(["email", "head_employee_id", "code", "is_active", "requires_approval"]));
   });
 
   it("withoutFieldPrefixes strips every known prefix and joins the texts like layoutValidation does", () => {

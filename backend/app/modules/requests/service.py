@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
-import re
+import unicodedata
 from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,7 +38,11 @@ from app.models.leave_type import LeaveType
 from app.modules.approvals.routing import create_approval_steps
 from app.modules.balances.service import accrue_before_read, get_total_balance
 from app.modules.business_rules.business_day import business_today, business_zone
-from app.modules.calendar.day_count import count_leave_days, find_end_date
+from app.modules.calendar.day_count import (
+    DateOutOfRangeError,
+    count_leave_days,
+    find_end_date,
+)
 from app.modules.requests.reservation import reserved_quantity
 from app.schemas.leave_request import LeaveRequestCreate
 
@@ -47,7 +51,15 @@ from app.schemas.leave_request import LeaveRequestCreate
 TIME_OFF_CODES = ("time_off", "time_off_hours")  # отгул: основание обязательно (`FR-DAYOFF-001`)
 BUSINESS_TRIP_CODE = "business_trip"  # командировка: место и цель обязательны (`FR-DAYOFF-002`)
 
-_EDGES = re.compile(r"^[\s\u200b]+|[\s\u200b]+$")
+# Невидимые символы по краям строки (`plan.md` §4 v1.46): пробельные по Юникоду (`Zs`, `Zl`, `Zp`),
+# форматирующие (`Cf`: нулевой ширины, мягкий перенос, метка порядка байтов, соединители) и
+# управляющие (`Cc`), плюс всё, что Python считает пробельным. Перечень задан категориями, а не
+# списком наугад; измерено: снимается 244 символа (Cf 161, Cc 64, Zs 17, Zl 1, Zp 1).
+_INVISIBLE_CATEGORIES = frozenset({"Cf", "Zs", "Zl", "Zp", "Cc"})
+
+
+def _is_invisible(char: str) -> bool:
+    return char.isspace() or unicodedata.category(char) in _INVISIBLE_CATEGORIES
 
 
 class LeaveRequestError(ValueError):
@@ -75,16 +87,23 @@ class CreatedLeaveRequest:
     steps: list[ApprovalStep]
 
 
-def normalize_text(value: str | None, *, what: str) -> str | None:
-    """Обрезка пробельных символов и пробела нулевой ширины (U+200B) по краям; неразрывный пробел
-    (U+00A0) Python считает пробельным. Пустое после нормализации - отказ: `CHECK` базы эти два
-    символа не ловит (измерено, PR #209). `None` остаётся `None`."""
+def clean_text(value: str | None, *, what: str) -> str | None:
+    """Нормализация текстового поля: `None` остаётся `None`; невидимые символы по краям снимаются
+    (`_is_invisible`); строка, пустая ПОСЛЕ нормализации, возвращается как `""` - решает вызывающий:
+    у поля, обязательного для вида, это отказ «значение пустое», у неиспользуемого и необязательного
+    поля - то же, что не переданное (`plan.md` §4 v1.46). Символ `NUL` внутри строки отклоняется
+    здесь: драйвер базы отвергает его своей ошибкой (измерено), и без этой проверки ответ был
+    бы 500. `CHECK` базы эти символы не ловит (измерено: из 244 снимаемых база пропускает 223)."""
     if value is None:
         return None
-    cleaned = _EDGES.sub("", value)
-    if not cleaned:
-        raise LeaveRequestError(f"{what}: значение пустое")
-    return cleaned
+    if "\x00" in value:
+        raise LeaveRequestError(f"{what}: недопустимый символ (NUL)")
+    start, end = 0, len(value)
+    while start < end and _is_invisible(value[start]):
+        start += 1
+    while end > start and _is_invisible(value[end - 1]):
+        end -= 1
+    return value[start:end]
 
 
 async def create_leave_request(
@@ -144,14 +163,25 @@ def _validated_fields(payload: LeaveRequestCreate, leave_type: LeaveType) -> dic
         raise LeaveRequestError(
             "Дата отработанного дня указывается только при основании-компенсации"
         )
-    destination = normalize_text(payload.trip_destination, what="Место командировки")
-    purpose = normalize_text(payload.trip_purpose, what="Цель командировки")
+    destination = clean_text(payload.trip_destination, what="Место командировки")
+    purpose = clean_text(payload.trip_purpose, what="Цель командировки")
     if is_trip:
+        # Поле ОБЯЗАТЕЛЬНО для вида: пустая строка - отказ «значение пустое», не «не передано».
+        for value, what in ((destination, "Место командировки"), (purpose, "Цель командировки")):
+            if value == "":
+                raise LeaveRequestError(f"{what}: значение пустое")
         if destination is None or purpose is None:
             raise LeaveRequestError("Для командировки нужно указать место и цель")
-    elif destination is not None or purpose is not None:
-        raise LeaveRequestError("Место и цель указываются только для командировки")
-    number = normalize_text(payload.document_number, what="Номер документа")
+    else:
+        # Поле для вида НЕ используется: пустая (в том числе после нормализации) строка - то же,
+        # что не переданное, форма с `""` вместо `null` ложного отказа не получает.
+        destination = destination or None
+        purpose = purpose or None
+        if destination is not None or purpose is not None:
+            raise LeaveRequestError("Место и цель указываются только для командировки")
+    # Номер документа необязателен при подаче (`FR-REQ-005`: блокируется финальное согласование):
+    # пустая строка - не переданный номер.
+    number = clean_text(payload.document_number, what="Номер документа") or None
     has_document_fields = (
         number is not None
         or payload.document_date_from is not None
@@ -193,8 +223,23 @@ async def _period_and_quantity(
         _require_period(payload.start_date, payload.end_date)
         if payload.quantity is None or payload.quantity <= 0:
             raise LeaveRequestError("Для вида в часах нужно указать количество часов больше нуля")
+        # ПОТОЛОК здравого смысла, а не бизнес-правило (`plan.md` §4 v1.46): часов не больше, чем
+        # их в сутках за все календарные дни периода. Длина смены и допустимое число часов -
+        # предмет `T-M3-14`.
+        calendar_days = (payload.end_date - payload.start_date).days + 1
+        if payload.quantity > 24 * calendar_days:
+            raise LeaveRequestError(
+                f"Количество часов ({payload.quantity}) больше, чем часов в сутках за период "
+                f"({24 * calendar_days}): проверьте ввод"
+            )
         return payload.end_date, payload.quantity
     rule = leave_type.counted_non_working_days
+    if payload.quantity is not None:
+        # Сначала само количество: ноль и дробное называются своей причиной, а не «обе формы».
+        if payload.quantity <= 0:
+            raise LeaveRequestError("Количество дней должно быть больше нуля")
+        if payload.quantity != payload.quantity.to_integral_value():
+            raise LeaveRequestError("Количество дней должно быть целым")
     if payload.end_date is not None and payload.quantity is not None:
         raise LeaveRequestError(
             "Укажите либо дату окончания, либо количество дней, но не оба: два источника "
@@ -203,12 +248,11 @@ async def _period_and_quantity(
     if payload.end_date is None and payload.quantity is None:
         raise LeaveRequestError("Укажите дату окончания или количество дней")
     if payload.quantity is not None:
-        if payload.quantity <= 0:
-            raise LeaveRequestError("Количество дней должно быть больше нуля")
-        if payload.quantity != payload.quantity.to_integral_value():
-            raise LeaveRequestError("Количество дней должно быть целым")
         days = int(payload.quantity)
-        end_date = await find_end_date(session, payload.start_date, days, rule)
+        try:
+            end_date = await find_end_date(session, payload.start_date, days, rule)
+        except DateOutOfRangeError as error:
+            raise LeaveRequestError(str(error)) from error
         return end_date, Decimal(days)
     assert payload.end_date is not None
     _require_period(payload.start_date, payload.end_date)

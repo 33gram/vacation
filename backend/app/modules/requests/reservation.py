@@ -22,9 +22,32 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.leave_request import PENDING, LeaveRequest
 
 
+class ReservationRuleMissingError(RuntimeError):
+    """Среди заявок на согласовании есть СВЯЗАННАЯ (перенос, продление, отмена): правила её
+    участия в резерве нет. Перенос удерживает дни иначе, чем отмена (она их возвращает) и чем
+    продление (оно их добавляет), поэтому одним фильтром это не чинится, а молчаливая сумма дала бы
+    двойное удержание. Правило принадлежит `T-M3-06`/`T-M3-07`/`T-M3-08`/`T-M3-11` (и `T-M3-21` при
+    создании): создающая связанную заявку задача обязана решить участие, снять этот отказ и
+    закрыть случай тестом (`plan.md` §4 v1.46)."""
+
+
 async def reserved_quantity(
     session: AsyncSession, employee_id: int, leave_type_id: int
 ) -> Decimal:
+    related = await session.scalar(
+        select(func.count()).where(
+            LeaveRequest.employee_id == employee_id,
+            LeaveRequest.leave_type_id == leave_type_id,
+            LeaveRequest.status == PENDING,
+            LeaveRequest.related_kind.is_not(None),
+        )
+    )
+    if related:
+        raise ReservationRuleMissingError(
+            f"Среди заявок на согласовании есть связанные ({related}): правило их участия в "
+            "резерве не определено. Его задаёт задача, создающая связанные заявки (перенос, "
+            "продление, отмена: T-M3-06, T-M3-07, T-M3-08, T-M3-11)"
+        )
     result = await session.execute(
         select(func.coalesce(func.sum(LeaveRequest.quantity), 0)).where(
             LeaveRequest.employee_id == employee_id,

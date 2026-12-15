@@ -95,7 +95,8 @@ async def load_calendar(session: AsyncSession, years: tuple[int, ...] = (2026, 2
     rows = []
     for year in years:
         day = datetime.date(year, 1, 1)
-        while day.year == year:
+        last = datetime.date(year, 12, 31)
+        while True:
             if (day.month, day.day) in holidays:
                 kind = "holiday"
             elif day.weekday() >= 5:
@@ -103,6 +104,8 @@ async def load_calendar(session: AsyncSession, years: tuple[int, ...] = (2026, 2
             else:
                 kind = "working"
             rows.append(ProductionCalendarDay(date=day, day_type=kind))
+            if day == last:  # на 9999 год `day + 1` переполнило бы `datetime.date`
+                break
             day += datetime.timedelta(days=1)
     session.add_all(rows)
     await session.flush()

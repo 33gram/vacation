@@ -52,6 +52,18 @@ class ProductionCalendarNotLoadedError(Exception):
         super().__init__(f"Производственный календарь на {year} год не загружен")
 
 
+class DateOutOfRangeError(ValueError):
+    """Дата окончания, выведенная по количеству дней, выходит за предел допустимых дат (31.12.9999).
+    Перехват `OverflowError` арифметики дат (`plan.md` §4 v1.46): необработанное исключение дало бы
+    ответ 500, а граница `datetime.date` одна, и её значение вторым местом не дублируется."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Дата окончания выходит за предел допустимых дат (31.12.9999): "
+            "уменьшите количество дней"
+        )
+
+
 class ProductionCalendarGapError(Exception):
     """Год загружен, но в нём нет даты периода (календарь загружен неполно)."""
 
@@ -109,7 +121,10 @@ def end_date_for_count(
     if count <= 0:
         raise ValueError("Количество дней должно быть больше нуля")
     if counted_non_working_days == COUNT_ALL:
-        return start + datetime.timedelta(days=count - 1)
+        try:
+            return start + datetime.timedelta(days=count - 1)
+        except OverflowError as error:
+            raise DateOutOfRangeError() from error
     if counted_non_working_days not in (COUNT_WEEKENDS_ONLY, COUNT_NONE):
         raise ValueError(f"Неизвестное правило подсчёта: {counted_non_working_days!r}")
     if day_types is None:
@@ -124,7 +139,10 @@ def end_date_for_count(
             counted += 1
             if counted == count:
                 return day
-        day += datetime.timedelta(days=1)
+        try:
+            day += datetime.timedelta(days=1)
+        except OverflowError as error:
+            raise DateOutOfRangeError() from error
 
 
 async def load_day_types(

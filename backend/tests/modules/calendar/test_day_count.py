@@ -15,6 +15,7 @@ from app.modules.calendar.day_count import (
     COUNT_ALL,
     COUNT_NONE,
     COUNT_WEEKENDS_ONLY,
+    DateOutOfRangeError,
     ProductionCalendarGapError,
     ProductionCalendarNotLoadedError,
     count_days,
@@ -262,3 +263,26 @@ async def test_the_reverse_count_into_a_year_that_is_not_loaded_is_a_loud_refusa
 
 async def test_the_reverse_count_by_all_does_not_read_the_calendar(db_session) -> None:
     assert await find_end_date(db_session, D(2031, 1, 1), 14, COUNT_ALL) == D(2031, 1, 14)
+
+
+# --- предельные даты (plan.md v1.46): OverflowError превращается в отказ ------------------------
+
+
+def test_the_reverse_count_past_the_last_date_is_a_refusal_not_an_overflow() -> None:
+    last = D(9999, 12, 31)
+    assert end_date_for_count(D(9999, 12, 20), 12, COUNT_ALL) == last  # ровно до предела можно
+    with pytest.raises(DateOutOfRangeError) as excinfo:
+        end_date_for_count(D(9999, 12, 20), 13, COUNT_ALL)
+    assert "31.12.9999" in str(excinfo.value)
+
+    types = {D(9999, 12, 29) + datetime.timedelta(days=i): "working" for i in range(3)}
+    assert end_date_for_count(D(9999, 12, 29), 3, COUNT_NONE, types) == last
+    with pytest.raises(DateOutOfRangeError):
+        end_date_for_count(D(9999, 12, 29), 4, COUNT_NONE, types)  # 4-го считаемого дня нет
+
+
+def test_the_direct_count_at_the_last_date_does_not_overflow() -> None:
+    types = {D(9999, 12, 30): "working", D(9999, 12, 31): "working"}
+
+    assert count_days(D(9999, 12, 30), D(9999, 12, 31), COUNT_ALL) == 2
+    assert count_days(D(9999, 12, 30), D(9999, 12, 31), COUNT_NONE, types) == 2

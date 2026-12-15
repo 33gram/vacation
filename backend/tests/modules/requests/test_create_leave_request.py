@@ -23,12 +23,12 @@ from app.modules.approvals.routing import (
 )
 from app.modules.balances.service import get_total_balance
 from app.modules.calendar.day_count import ProductionCalendarNotLoadedError, count_leave_days
-from app.modules.requests.reservation import reserved_quantity
+from app.modules.requests.reservation import ReservationRuleMissingError, reserved_quantity
 from app.modules.requests.service import (
     BalanceOverrunNotConfirmedError,
     LeaveRequestError,
+    clean_text,
     create_leave_request,
-    normalize_text,
 )
 from app.schemas.leave_request import LeaveRequestCreate
 from tests.business_day import seeded_business_today
@@ -525,7 +525,7 @@ async def test_a_business_trip_needs_the_place_and_the_purpose(db_session) -> No
 @pytest.mark.parametrize("blank", ["", "   ", "\u00a0", "\u200b", " \u00a0\u200b \t"])
 async def test_a_value_empty_after_the_normalization_is_refused(db_session, blank: str) -> None:
     # `CHECK` базы неразрывный пробел и пробел нулевой ширины не ловит (измерено, PR #209):
-    # отказывает сервис.
+    # отказывает сервис. Поле ОБЯЗАТЕЛЬНО для командировки: пустое - отказ «значение пустое».
     ctx = await make_ctx(db_session)
     kind = await kind_by_code(db_session, "business_trip")
 
@@ -533,9 +533,6 @@ async def test_a_value_empty_after_the_normalization_is_refused(db_session, blan
         await _submit(db_session, ctx, kind, days=3, trip_destination=blank, trip_purpose="Цель")
     with pytest.raises(LeaveRequestError, match="пустое"):
         await _submit(db_session, ctx, kind, days=3, trip_destination="Место", trip_purpose=blank)
-    doc_kind = await make_kind(db_session, requires_document=True, tracked=False)
-    with pytest.raises(LeaveRequestError, match="пустое"):
-        await _submit(db_session, ctx, doc_kind, days=3, document_number=blank)
 
 
 async def test_the_values_are_stored_normalized(db_session) -> None:
@@ -553,7 +550,7 @@ async def test_the_values_are_stored_normalized(db_session) -> None:
 
     assert created.request.trip_destination == "Казань"
     assert created.request.trip_purpose == "Переговоры"
-    assert normalize_text(None, what="x") is None
+    assert clean_text(None, what="x") is None
 
 
 async def test_an_empty_document_number_is_accepted_at_the_submission(db_session) -> None:
@@ -700,3 +697,254 @@ async def test_a_broken_route_means_no_request_and_no_steps(db_session) -> None:
 
     assert await _count(db_session, LeaveRequest) == 0
     assert await _count(db_session, ApprovalStep) == 0
+
+
+# --- круг PR #213 review: пустые строки, невидимые символы, часы, предельные даты ---------------
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\u00a0", "\u200b", " \u00a0\u200b \t"])
+async def test_a_blank_string_on_a_field_the_kind_does_not_use_is_the_same_as_not_passed(
+    db_session, blank: str
+) -> None:
+    # Форма, присылающая "" вместо null, не получает ложного отказа на обычном отпуске.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, tracked=False)
+
+    created = await _submit(
+        db_session, ctx, kind, days=3, trip_destination=blank, trip_purpose=blank,
+        document_number=blank,
+    )
+
+    request = created.request
+    assert (request.trip_destination, request.trip_purpose, request.document_number) == (
+        None,
+        None,
+        None,
+    )
+
+
+async def test_a_non_blank_value_on_a_field_the_kind_does_not_use_is_still_refused(
+    db_session,
+) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, tracked=False)
+
+    with pytest.raises(LeaveRequestError, match="только для командировки"):
+        await _submit(db_session, ctx, kind, days=3, trip_destination="Казань")
+    with pytest.raises(LeaveRequestError, match="вида с документом"):
+        await _submit(db_session, ctx, kind, days=3, document_number="910")
+
+
+@pytest.mark.parametrize("blank", ["", " \u00a0\u200b "])
+async def test_a_blank_document_number_on_a_document_kind_is_not_passed_not_refused(
+    db_session, blank: str
+) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, requires_document=True, tracked=False)
+
+    created = await _submit(db_session, ctx, kind, days=3, document_number=blank)
+
+    assert created.request.document_number is None
+
+
+@pytest.mark.parametrize(
+    "char",
+    ["\ufeff", "\u2060", "\u200c", "\u200d", "\u00ad", "\u2007", "\u202f", "\u180e", "\x01"],
+    ids=["feff", "word_joiner", "zwnj", "zwj", "soft_hyphen", "figure_space", "narrow_nbsp",
+         "mongolian_separator", "control_01"],
+)
+async def test_the_invisible_characters_of_the_unicode_categories_are_stripped_and_refused_if_alone(
+    db_session, char: str
+) -> None:
+    # Названные ревью символы (U+FEFF, U+2060, U+200C, U+200D, U+00AD) и другие из категорий Cf, Zs,
+    # Cc: по краям снимаются, одни - «значение пустое» на обязательном поле.
+    ctx = await make_ctx(db_session)
+    kind = await kind_by_code(db_session, "business_trip")
+
+    created = await _submit(
+        db_session, ctx, kind, days=3, trip_destination=f"{char}Казань{char}",
+        trip_purpose=f"{char}{char}Цель{char}",
+    )
+    with pytest.raises(LeaveRequestError, match="пустое"):
+        await _submit(db_session, ctx, kind, days=3, trip_destination=char, trip_purpose="Цель")
+
+    assert (created.request.trip_destination, created.request.trip_purpose) == ("Казань", "Цель")
+
+
+async def test_known_boundary_visible_blanks_outside_the_categories_pass_as_non_empty(
+    db_session,
+) -> None:
+    # ОСТАТОЧНЫЙ РИСК (измерено, `plan.md` §4 v1.46): «пустышки», которые Юникод не относит к
+    # невидимым категориям (Hangul filler U+3164, Braille blank U+2800, U+034F), проходят как
+    # непустые. Тест закрепляет границу: если её решат закрыть, он покраснеет.
+    ctx = await make_ctx(db_session)
+    kind = await kind_by_code(db_session, "business_trip")
+
+    created = await _submit(
+        db_session, ctx, kind, days=3, trip_destination="\u3164\u2800", trip_purpose="Цель"
+    )
+
+    assert created.request.trip_destination == "\u3164\u2800"
+
+
+async def test_a_nul_character_is_refused_by_the_service_not_by_the_driver(db_session) -> None:
+    # Драйвер базы отвергает NUL своей ошибкой (измерено: asyncpg `CharacterNotInRepertoireError`),
+    # без проверки сервиса ответ эндпоинта был бы 500.
+    ctx = await make_ctx(db_session)
+    kind = await kind_by_code(db_session, "business_trip")
+
+    with pytest.raises(LeaveRequestError, match="NUL"):
+        await _submit(
+            db_session, ctx, kind, days=3, trip_destination="Ка\x00зань", trip_purpose="Цель"
+        )
+    assert await _count(db_session, LeaveRequest) == 0
+
+
+@pytest.mark.parametrize(
+    ("quantity", "fragment"),
+    [(Decimal(0), "больше нуля"), (Decimal(-1), "больше нуля"), (Decimal("2.5"), "целым")],
+)
+async def test_a_zero_quantity_with_an_end_date_names_the_zero_not_the_two_forms(
+    db_session, quantity: Decimal, fragment: str
+) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, tracked=False)
+
+    with pytest.raises(LeaveRequestError, match=fragment) as excinfo:
+        await _submit(db_session, ctx, kind, days=3, quantity=quantity)
+
+    assert "либо" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("hours", "days", "accepted"),
+    [
+        (Decimal(24), 1, True),
+        (Decimal("24.01"), 1, False),
+        (Decimal(1000), 1, False),
+        (Decimal(48), 2, True),
+        (Decimal(49), 2, False),
+        (Decimal("0.5"), 1, True),
+    ],
+)
+async def test_the_hours_have_a_ceiling_of_24_per_calendar_day_of_the_period(
+    db_session, hours: Decimal, days: int, accepted: bool
+) -> None:
+    # Потолок здравого смысла, а не бизнес-правило: длина смены - `T-M3-14`.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, unit="hours", counted="none", tracked=False)
+
+    if accepted:
+        created = await _submit(db_session, ctx, kind, days=days, quantity=hours)
+        assert created.request.quantity == hours
+    else:
+        with pytest.raises(LeaveRequestError, match="часов в сутках"):
+            await _submit(db_session, ctx, kind, days=days, quantity=hours)
+        assert await _count(db_session, LeaveRequest) == 0
+
+
+@pytest.mark.parametrize("counted", ["all", "none"])
+async def test_the_reverse_count_at_the_limit_of_dates_is_a_refusal_of_the_service(
+    db_session, counted: str
+) -> None:
+    # `OverflowError` Python на 9999-12-31 раньше уходил наружу необработанным (ответ был бы 500).
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session, years=(9999,))
+    kind = await make_kind(db_session, counted=counted, tracked=False)
+
+    with pytest.raises(LeaveRequestError, match="предел допустимых дат"):
+        await _submit_by_count(db_session, ctx, kind, Decimal(100), start=D(9999, 12, 20))
+    assert await _count(db_session, LeaveRequest) == 0
+
+
+async def test_the_direct_count_at_the_limit_of_dates_does_not_overflow(db_session) -> None:
+    # Прямое направление на предельной дате не переполняется: период кончается 9999-12-31.
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session, years=(9999,))
+    all_kind = await make_kind(db_session, counted="all", tracked=False)
+    none_kind = await make_kind(db_session, counted="none", tracked=False)
+
+    by_all = await create_leave_request(
+        db_session,
+        LeaveRequestCreate(
+            employee_id=ctx.employee_id, leave_type_id=all_kind.id,
+            start_date=D(9999, 12, 30), end_date=D(9999, 12, 31),
+        ),
+        actor_account_id=ctx.hr_account_id,
+    )
+    by_none = await create_leave_request(
+        db_session,
+        LeaveRequestCreate(
+            employee_id=ctx.employee_id, leave_type_id=none_kind.id,
+            start_date=D(9999, 12, 20), end_date=D(9999, 12, 31),
+        ),
+        actor_account_id=ctx.hr_account_id,
+    )
+
+    assert by_all.request.quantity == Decimal(2)
+    assert by_none.request.end_date == D(9999, 12, 31)
+
+
+async def test_the_reverse_count_by_the_last_day_exactly_is_still_accepted(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, counted="all", tracked=False)
+
+    created = await _submit_by_count(db_session, ctx, kind, Decimal(12), start=D(9999, 12, 20))
+
+    assert created.request.end_date == D(9999, 12, 31)
+
+
+# --- резерв и связанные заявки (T-M3-06/07/08/11 решат правило) -------------------------------
+
+
+async def test_a_pending_related_request_makes_the_reserve_refuse_loudly(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    await give_balance(db_session, ctx, kind, 56)
+    first = await _submit(db_session, ctx, kind)
+    related = await _submit(db_session, ctx, kind, confirm_balance_overrun=True)
+    related.request.related_request_id = first.request.id
+    related.request.related_kind = "transfer"
+    await db_session.flush()
+
+    with pytest.raises(ReservationRuleMissingError) as excinfo:
+        await reserved_quantity(db_session, ctx.employee_id, kind.id)
+    with pytest.raises(ReservationRuleMissingError):
+        await _submit(db_session, ctx, kind, days=1)
+
+    for adressee in ("T-M3-06", "T-M3-07", "T-M3-08", "T-M3-11"):
+        assert adressee in str(excinfo.value)
+
+
+async def test_a_related_request_that_is_not_pending_does_not_stop_the_reserve(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    await give_balance(db_session, ctx, kind, 56)
+    first = await _submit(db_session, ctx, kind)
+    related = await _submit(db_session, ctx, kind, confirm_balance_overrun=True)
+    related.request.related_request_id = first.request.id
+    related.request.related_kind = "cancellation"
+    related.request.status = "approved"
+    await db_session.flush()
+
+    assert await reserved_quantity(db_session, ctx.employee_id, kind.id) == Decimal(28)
+
+
+async def test_the_related_request_of_another_employee_or_kind_does_not_stop_the_reserve(
+    db_session,
+) -> None:
+    ctx = await make_ctx(db_session)
+    other = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    other_kind = await make_kind(db_session)
+    for who, k in ((ctx, kind), (other, kind), (ctx, other_kind)):
+        await give_balance(db_session, who, k, 56)
+    first = await _submit(db_session, other, kind)
+    related = await _submit(db_session, other, kind, confirm_balance_overrun=True)
+    related.request.related_request_id = first.request.id
+    related.request.related_kind = "extension"
+    await db_session.flush()
+    await _submit(db_session, ctx, other_kind)
+
+    assert await reserved_quantity(db_session, ctx.employee_id, kind.id) == Decimal(0)
+    assert await reserved_quantity(db_session, ctx.employee_id, other_kind.id) == Decimal(28)

@@ -2,8 +2,9 @@
 
 `extra="forbid"`: поле, которого схема не знает, - отказ, а не молчаливое игнорирование. Связанные
 заявки (`related_*`) здесь НЕ принимаются: перенос, продление и отмена - отдельные операции
-(`T-M3-08`, `T-M3-11`, `T-M3-07`). Количество вводится только для вида в часах (`unit = 'hours'`);
-для видов в днях его считает Система по датам и календарю.
+(`T-M3-08`, `T-M3-11`, `T-M3-07`). У вида в днях задаётся дата окончания ИЛИ количество дней
+(не обе формы и не ни одной; дату окончания по количеству выводит Система по календарю); у вида в
+часах - дата окончания и количество часов.
 """
 
 from __future__ import annotations
@@ -25,7 +26,9 @@ class LeaveRequestCreate(BaseModel):
     employee_id: int
     leave_type_id: int
     start_date: datetime.date
-    end_date: datetime.date
+    # Дата окончания ИЛИ количество дней - ровно одно из двух у вида в днях (`FR-REQ-001`); у вида
+    # в часах дата окончания обязательна, а количество - это ЧАСЫ (`FR-DAYOFF-001`).
+    end_date: datetime.date | None = None
     quantity: Decimal | None = Field(default=None, max_digits=7, decimal_places=2)
     basis: Basis | None = None
     worked_date: datetime.date | None = None

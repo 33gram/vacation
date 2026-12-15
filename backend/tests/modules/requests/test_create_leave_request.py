@@ -22,7 +22,7 @@ from app.modules.approvals.routing import (
     ApprovalRouteNotFoundError,
 )
 from app.modules.balances.service import get_total_balance
-from app.modules.calendar.day_count import ProductionCalendarNotLoadedError
+from app.modules.calendar.day_count import ProductionCalendarNotLoadedError, count_leave_days
 from app.modules.requests.reservation import reserved_quantity
 from app.modules.requests.service import (
     BalanceOverrunNotConfirmedError,
@@ -299,12 +299,143 @@ async def test_an_hours_kind_without_a_positive_quantity_is_refused(
         await _submit(db_session, ctx, kind, days=1, quantity=quantity)
 
 
-async def test_a_days_kind_refuses_an_entered_quantity(db_session) -> None:
+async def test_a_days_kind_refuses_both_forms_together_and_neither(db_session) -> None:
+    # Два источника истины недопустимы (`plan.md` v1.45): дата окончания И количество - отказ;
+    # ни той, ни другого - тоже.
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session, tracked=False)
 
-    with pytest.raises(LeaveRequestError, match="считает Система"):
+    with pytest.raises(LeaveRequestError, match="либо дату окончания, либо количество"):
         await _submit(db_session, ctx, kind, days=3, quantity=Decimal(3))
+    with pytest.raises(LeaveRequestError, match="Укажите дату окончания или количество"):
+        await create_leave_request(
+            db_session,
+            LeaveRequestCreate(
+                employee_id=ctx.employee_id, leave_type_id=kind.id, start_date=START
+            ),
+            actor_account_id=ctx.hr_account_id,
+        )
+    assert await _count(db_session, LeaveRequest) == 0
+
+
+async def _submit_by_count(session, ctx, kind, quantity, *, start=START, **extra):
+    return await create_leave_request(
+        session,
+        LeaveRequestCreate(
+            employee_id=ctx.employee_id,
+            leave_type_id=kind.id,
+            start_date=start,
+            quantity=quantity,
+            **extra,
+        ),
+        actor_account_id=ctx.hr_account_id,
+    )
+
+
+@pytest.mark.parametrize("counted", ["all", "weekends_only", "none"])
+async def test_the_number_of_days_instead_of_the_end_date_gives_exactly_that_number(
+    db_session, counted: str
+) -> None:
+    # ИНВАРИАНТ, связывающий обе формы: дата окончания, выведенная из N, при прямом подсчёте даёт
+    # ровно N. Период с 1 мая 2026 (праздник, выходные внутри) и с началом на празднике.
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session)
+    kind = await make_kind(db_session, counted=counted, tracked=False)
+
+    for n in (1, 2, 5, 14):
+        created = await _submit_by_count(db_session, ctx, kind, Decimal(n), start=D(2026, 5, 1))
+        request = created.request
+        assert request.quantity == Decimal(n)
+        assert request.end_date >= request.start_date
+        forward = await count_leave_days(
+            db_session, request.start_date, request.end_date, counted
+        )
+        assert forward == n, (counted, n, request.end_date)
+
+
+async def test_the_end_date_of_the_number_form_is_the_nth_counted_day_with_a_holiday_inside(
+    db_session,
+) -> None:
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session)
+    kind = await make_kind(db_session, counted="none", tracked=False)
+
+    # С 29 апреля 2026 (среда): 29, 30 апреля рабочие, 1 мая - праздник, 2-3 мая - выходные,
+    # 4 мая - рабочий: пятый рабочий день - 6 мая; праздник и выходные внутри периода входят.
+    created = await _submit_by_count(db_session, ctx, kind, Decimal(5), start=D(2026, 4, 29))
+
+    assert created.request.end_date == D(2026, 5, 6)
+
+
+async def test_the_number_form_over_the_turn_of_the_year_reads_both_years(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session)
+    kind = await make_kind(db_session, counted="weekends_only", tracked=False)
+
+    created = await _submit_by_count(db_session, ctx, kind, Decimal(14), start=D(2026, 12, 25))
+
+    # С 25 декабря: 14 дней, 1 января - праздник и не считается: 15 календарных дней.
+    assert created.request.end_date == D(2027, 1, 8)
+    assert created.request.quantity == Decimal(14)
+
+
+async def test_the_number_form_into_a_year_that_is_not_loaded_refuses_and_writes_nothing(
+    db_session,
+) -> None:
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session, years=(2026,))
+    kind = await make_kind(db_session, counted="none", tracked=False)
+
+    with pytest.raises(ProductionCalendarNotLoadedError) as excinfo:
+        await _submit_by_count(db_session, ctx, kind, Decimal(20), start=D(2026, 12, 21))
+
+    assert "2027" in str(excinfo.value)
+    assert await _count(db_session, LeaveRequest) == 0
+    assert await _count(db_session, ApprovalStep) == 0
+
+
+@pytest.mark.parametrize(
+    ("quantity", "fragment"),
+    [(Decimal(0), "больше нуля"), (Decimal(-3), "больше нуля"), (Decimal("2.5"), "целым")],
+)
+async def test_the_number_of_days_must_be_a_positive_integer(
+    db_session, quantity: Decimal, fragment: str
+) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, tracked=False)
+
+    with pytest.raises(LeaveRequestError, match=fragment):
+        await _submit_by_count(db_session, ctx, kind, quantity)
+
+    assert await _count(db_session, LeaveRequest) == 0
+
+
+async def test_the_number_form_counts_toward_the_balance_check(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    await give_balance(db_session, ctx, kind, 10)
+
+    with pytest.raises(BalanceOverrunNotConfirmedError) as excinfo:
+        await _submit_by_count(db_session, ctx, kind, Decimal(11))
+    created = await _submit_by_count(
+        db_session, ctx, kind, Decimal(11), confirm_balance_overrun=True
+    )
+
+    assert (excinfo.value.requested, excinfo.value.available) == (Decimal(11), Decimal(10))
+    assert created.request.balance_overrun_confirmed is True
+
+
+async def test_the_hours_kind_does_not_take_the_number_of_days_form(db_session) -> None:
+    # У вида в часах количество - это ЧАСЫ (`FR-DAYOFF-001`), а не число дней: форма «количество
+    # вместо даты окончания» к нему не применяется, дата окончания обязательна.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, unit="hours", counted="none", tracked=False)
+
+    with pytest.raises(LeaveRequestError, match="укажите дату окончания периода") as excinfo:
+        await _submit_by_count(db_session, ctx, kind, Decimal(4))
+
+    assert "это часы" in str(excinfo.value)
+    assert await _count(db_session, LeaveRequest) == 0
 
 
 async def test_a_period_without_a_counted_day_is_refused(db_session) -> None:

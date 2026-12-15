@@ -19,6 +19,8 @@ from app.modules.calendar.day_count import (
     ProductionCalendarNotLoadedError,
     count_days,
     count_leave_days,
+    end_date_for_count,
+    find_end_date,
     load_day_types,
 )
 
@@ -152,3 +154,111 @@ async def test_the_connected_count_follows_the_rule_on_the_loaded_calendar(db_se
     assert await count_leave_days(db_session, START, END, COUNT_ALL) == 5
     assert await count_leave_days(db_session, START, END, COUNT_WEEKENDS_ONLY) == 4
     assert await count_leave_days(db_session, START, END, COUNT_NONE) == 2
+
+
+# --- обратный подсчёт: дата окончания по количеству дней (plan.md v1.45) -------------------------
+
+
+def _year_calendar(year: int) -> dict[datetime.date, str]:
+    """Календарь года для проверки инварианта: выходные - суббота и воскресенье, праздники - 1
+    января, 1 и 9 мая и 31 декабря (праздники и в хвосте, и внутри периодов), остальное
+    рабочее."""
+    holidays = {(1, 1), (5, 1), (5, 9), (12, 31)}
+    result: dict[datetime.date, str] = {}
+    day = D(year, 1, 1)
+    while day.year == year:
+        if (day.month, day.day) in holidays:
+            result[day] = "holiday"
+        elif day.weekday() >= 5:
+            result[day] = "weekend"
+        else:
+            result[day] = "working"
+        day += datetime.timedelta(days=1)
+    return result
+
+
+@pytest.mark.parametrize(
+    ("rule", "count", "expected"),
+    [
+        # С 1 мая 2026: пт-праздник, сб, вс, пн, вт, ср, чт, пт; 9 мая - сб-праздник.
+        (COUNT_ALL, 5, D(2026, 5, 5)),
+        (COUNT_WEEKENDS_ONLY, 4, D(2026, 5, 5)),
+        (COUNT_NONE, 2, D(2026, 5, 5)),
+        (COUNT_NONE, 5, D(2026, 5, 8)),
+        (COUNT_WEEKENDS_ONLY, 1, D(2026, 5, 2)),
+    ],
+    ids=["all", "weekends_only", "none", "none_over_weekend", "weekends_only_first_is_weekend"],
+)
+def test_the_end_date_is_the_nth_counted_day(
+    rule: str, count: int, expected: datetime.date
+) -> None:
+    assert end_date_for_count(D(2026, 5, 1), count, rule, _year_calendar(2026)) == expected
+
+
+def test_a_holiday_in_the_tail_does_not_end_the_period() -> None:
+    # 8 мая 2026 - пятница; 9 мая - праздник (суббота), 10 мая - воскресенье: период по правилу
+    # `none` на 1 рабочий день от 8 мая кончается 8 мая, а не уходит в праздник.
+    types = _year_calendar(2026)
+    assert end_date_for_count(D(2026, 5, 8), 1, COUNT_NONE, types) == D(2026, 5, 8)
+    # 2 рабочих дня: праздник и выходные внутри периода входят, концом становится понедельник
+    # 11 мая.
+    assert end_date_for_count(D(2026, 5, 8), 2, COUNT_NONE, types) == D(2026, 5, 11)
+
+
+def test_a_period_may_start_on_a_day_that_is_not_counted() -> None:
+    # Начало на празднике (1 мая): первый считаемый день по `none` - 4 мая.
+    types = _year_calendar(2026)
+    assert end_date_for_count(D(2026, 5, 1), 1, COUNT_NONE, types) == D(2026, 5, 4)
+
+
+@pytest.mark.parametrize("rule", [COUNT_ALL, COUNT_WEEKENDS_ONLY, COUNT_NONE])
+def test_the_invariant_the_end_date_derived_from_n_counts_exactly_n(rule: str) -> None:
+    # ГЛАВНЫЙ тест: обратный подсчёт связан с прямым. Для каждого начала года (в том числе праздник
+    # и выходной) и каждого N от 1 до 40 прямой подсчёт периода «начало - выведенный конец» даёт
+    # ровно N, а конец - считаемый день (для `all` - любой).
+    types = _year_calendar(2026) | _year_calendar(2027)
+    for offset in range(0, 330, 7):
+        start = D(2026, 1, 1) + datetime.timedelta(days=offset)
+        for n in range(1, 41):
+            end = end_date_for_count(start, n, rule, types)
+            assert count_days(start, end, rule, types) == n, (rule, start, n, end)
+            if rule != COUNT_ALL:
+                assert count_days(end, end, rule, types) == 1, (rule, start, n, end)
+
+
+def test_the_reverse_count_is_a_loud_refusal_on_a_gap_and_on_a_non_positive_count() -> None:
+    types = {D(2026, 5, 1): "working"}
+    with pytest.raises(ProductionCalendarGapError) as excinfo:
+        end_date_for_count(D(2026, 5, 1), 3, COUNT_NONE, types)
+    assert "02.05.2026" in str(excinfo.value)
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            end_date_for_count(D(2026, 5, 1), bad, COUNT_ALL)
+    with pytest.raises(ValueError):
+        end_date_for_count(D(2026, 5, 1), 1, "sometimes", types)
+
+
+async def test_the_reader_finds_the_end_date_over_the_turn_of_the_year(db_session) -> None:
+    await _load(db_session, _year_calendar(2026) | _year_calendar(2027))
+
+    # 28 рабочих дней от 21 декабря 2026 через Новый год.
+    end = await find_end_date(db_session, D(2026, 12, 21), 28, COUNT_NONE)
+
+    types = _year_calendar(2026) | _year_calendar(2027)
+    assert count_days(D(2026, 12, 21), end, COUNT_NONE, types) == 28
+    assert end.year == 2027
+
+
+async def test_the_reverse_count_into_a_year_that_is_not_loaded_is_a_loud_refusal(
+    db_session,
+) -> None:
+    await _load(db_session, _year_calendar(2026))
+
+    with pytest.raises(ProductionCalendarNotLoadedError) as excinfo:
+        await find_end_date(db_session, D(2026, 12, 21), 28, COUNT_NONE)
+
+    assert str(excinfo.value) == "Производственный календарь на 2027 год не загружен"
+
+
+async def test_the_reverse_count_by_all_does_not_read_the_calendar(db_session) -> None:
+    assert await find_end_date(db_session, D(2031, 1, 1), 14, COUNT_ALL) == D(2031, 1, 14)

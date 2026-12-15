@@ -36,6 +36,13 @@ _MAIN_UNTRACKED = (
 )
 
 
+_APPROVAL_REQUIRED = (
+    "requires_approval: Признак «Требует согласования» снять нельзя: все виды отсутствий идут по "
+    "маршруту согласования, заявка без согласования недопустима (FR-APPR-001); поведение вида "
+    "без согласования - отдельная задача (T-M3-41)"
+)
+
+
 def _body(**overrides) -> dict:
     body = {
         "code": "comp_leave",
@@ -420,3 +427,77 @@ async def test_another_type_may_be_deactivated_and_lose_the_flag(db_session, api
 
     assert response.status_code == 200
     assert (response.json()["is_active"], response.json()["balance_tracked"]) == (False, False)
+
+
+# --- признак «Требует согласования» снять нельзя (T-M3-05, решение заказчика 15.12.2026) --------
+
+
+async def test_the_approval_flag_cannot_be_cleared_on_any_type(db_session, api_client) -> None:
+    hr = await _account(db_session, "hr_admin")
+    type_id = await _type_id(db_session, "study")
+
+    response = await api_client.put(
+        f"{_URL}/{type_id}",
+        json=_body(code="study", requires_approval=False),
+        headers=bearer_header(hr),
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == _APPROVAL_REQUIRED
+    stored = await db_session.scalar(
+        text("SELECT requires_approval FROM leave_types WHERE id = :i"), {"i": type_id}
+    )
+    assert stored is True  # отказ ничего не записал
+
+
+async def test_a_type_cannot_be_created_without_the_approval_flag(db_session, api_client) -> None:
+    hr = await _account(db_session, "hr_admin")
+
+    response = await api_client.post(
+        _URL, json=_body(code="no_approval", requires_approval=False), headers=bearer_header(hr)
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == _APPROVAL_REQUIRED
+    created = await db_session.scalar(
+        text("SELECT count(*) FROM leave_types WHERE code = 'no_approval'")
+    )
+    assert created == 0
+
+
+async def test_the_flag_kept_set_is_accepted_on_create_and_edit(db_session, api_client) -> None:
+    # Ложный отказ: признак включён - создание и правка проходят, как и раньше.
+    hr = await _account(db_session, "hr_admin")
+    created = await api_client.post(
+        _URL, json=_body(code="with_approval", requires_approval=True), headers=bearer_header(hr)
+    )
+    assert created.status_code == 201
+    edited = await api_client.put(
+        f"{_URL}/{created.json()['id']}",
+        json=_body(code="with_approval", name="Новое имя", requires_approval=True),
+        headers=bearer_header(hr),
+    )
+    assert edited.status_code == 200
+
+
+async def test_the_main_type_without_the_flag_is_refused_and_all_violations_are_named(
+    db_session, api_client
+) -> None:
+    hr = await _account(db_session, "hr_admin")
+    main_id = await _type_id(db_session, "annual_paid")
+
+    only_flag = await api_client.put(
+        f"{_URL}/{main_id}",
+        json=_body(code="annual_paid", requires_approval=False),
+        headers=bearer_header(hr),
+    )
+    both = await api_client.put(
+        f"{_URL}/{main_id}",
+        json=_body(code="annual_paid", is_active=False, requires_approval=False),
+        headers=bearer_header(hr),
+    )
+
+    assert only_flag.status_code == 400
+    assert only_flag.json()["detail"] == _APPROVAL_REQUIRED
+    assert both.status_code == 400
+    assert both.json()["detail"] == f"{_MAIN_DEACTIVATED}; {_APPROVAL_REQUIRED}"

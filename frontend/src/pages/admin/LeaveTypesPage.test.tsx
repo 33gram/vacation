@@ -324,6 +324,24 @@ describe("PUT 400 field prefixes (T-M2-27)", () => {
     expect(fieldItemOf("По виду ведётся остаток")).toContainElement(screen.getByText(TRACKED));
     expect(document.querySelector(".ant-alert")).toBeNull();
   });
+
+  it("the refusal to clear «Требует согласования» (T-M3-05) goes under its own field, without the prefix", async () => {
+    const APPROVAL =
+      "Признак «Требует согласования» снять нельзя: все виды отсутствий идут по маршруту согласования, заявка без согласования недопустима (FR-APPR-001); поведение вида без согласования - отдельная задача (T-M3-41)";
+    mockBackend("hr_admin", [ANNUAL, TIME_OFF], () => ({
+      status: 400,
+      body: { detail: `requires_approval: ${APPROVAL}` },
+    }));
+    const user = userEvent.setup();
+    renderApp("/admin/leave-types/1");
+    await user.click(await screen.findByRole("button", { name: "Редактировать" }));
+    await user.click(screen.getByRole("switch", { name: "Требует согласования" }));
+    await user.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    expect(fieldItemOf("Требует согласования")).toContainElement(await screen.findByText(APPROVAL));
+    expect(screen.queryByText(/requires_approval:/)).toBeNull();
+    expect(document.querySelector(".ant-alert")).toBeNull();
+  });
 });
 
 describe("422 validation errors (T-M2-28)", () => {

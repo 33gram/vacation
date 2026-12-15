@@ -49,6 +49,7 @@ export const FIELD_ERROR_PREFIXES = [
   "code",
   "is_active",
   "balance_tracked",
+  "requires_approval",
   "entry_date",
   "as_of",
   "termination_date",

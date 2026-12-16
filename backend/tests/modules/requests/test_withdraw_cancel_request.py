@@ -488,18 +488,42 @@ async def test_a_closed_cancellation_does_not_block_a_new_one(db_session, closin
     assert original.status == "approved"  # отзыв или отказ по отмене исходную не трогает
 
 
-async def test_the_cancellation_of_a_terminated_employee_request_is_refused(db_session) -> None:
-    # Заявка на отмену - новая заявка: та же проверка, что на подаче (`FR-EMP-004/1`).
+@pytest.mark.parametrize("who", ["employee", "hr"])
+async def test_the_cancellation_of_a_terminated_employee_request_is_allowed(
+    db_session, who
+) -> None:
+    # Решение заказчика (раздел 13 п. 52): блокировка подачи (`FR-EMP-004/1`) заявку на отмену не
+    # закрывает - отмена закрывает обязательство, а не создаёт отсутствие. Право - по п. 51, без
+    # отдельного условия по роли для уволенного.
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
     original = await _approved(db_session, ctx, kind)
     await terminate(db_session, ctx.employee_id)
+    actor = await _acc(db_session, ctx.own_account_id if who == "employee" else ctx.hr_account_id)
+
+    created = await create_cancellation_request(db_session, original.id, actor=actor, now=NOW)
+
+    assert created.request.status == "pending"
+    assert created.request.related_kind == "cancellation"
+    assert created.request.related_request_id == original.id
+    assert [s.approver_role for s in created.steps] == ["manager", "hr_admin"]
+
+
+async def test_a_new_request_for_a_terminated_employee_stays_refused_after_a_cancellation(
+    db_session,
+) -> None:
+    # Негативный контроль: исключение для отмены не протекает в подачу (`FR-EMP-004/1`).
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    await terminate(db_session, ctx.employee_id)
+    await create_cancellation_request(
+        db_session, original.id, actor=await _acc(db_session, ctx.hr_account_id), now=NOW
+    )
     before = await _snapshot(db_session)
 
     with pytest.raises(LeaveRequestError, match="уволен"):
-        await create_cancellation_request(
-            db_session, original.id, actor=await _acc(db_session, ctx.hr_account_id)
-        )
+        await _pending(db_session, ctx, kind)
 
     assert await _snapshot(db_session) == before
 

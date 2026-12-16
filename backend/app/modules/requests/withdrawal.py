@@ -40,7 +40,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.time_utils import utcnow
 from app.models.account import Account
-from app.models.employee import Employee
 from app.models.leave_request import (
     APPROVED,
     CANCELLED,
@@ -125,7 +124,9 @@ async def create_cancellation_request(
 ) -> CreatedLeaveRequest:
     """Заявка на отмену согласованной: период, количество, сотрудник и вид - ИСХОДНОЙ (заявка
     называет, ЧТО отменяется); остальные поля пусты. Проверки остатка нет: отмена дни возвращает
-    (возврат - `T-M3-34`, при согласовании). Исходная не меняется."""
+    (возврат - `T-M3-34`, при согласовании). Исходная не меняется. Уволенному отмена НЕ закрыта
+    (решение заказчика, `requirements.md` §13 п. 52): она закрывает обязательство, а не создаёт
+    отсутствие; блокировка подачи (`FR-EMP-004/1`) остаётся только в `create_leave_request`."""
     original = await _lock_request(session, original_id)
     if not can_withdraw_or_cancel(actor, original):
         raise LeaveRequestPermissionError(
@@ -133,10 +134,6 @@ async def create_cancellation_request(
         )
     if original.status != APPROVED:
         raise LeaveRequestError("Отменить через заявку на отмену можно только согласованную заявку")
-    employee = await session.get(Employee, original.employee_id)
-    if employee is not None and employee.employment_status == "terminated":
-        # Заявка на отмену - НОВАЯ заявка; та же проверка, что на подаче (`FR-EMP-004/1`).
-        raise LeaveRequestError("Сотрудник уволен: подача новых заявок от его имени закрыта")
     open_related = await session.scalar(
         select(LeaveRequest.id)
         .where(LeaveRequest.related_request_id == original.id, LeaveRequest.status == PENDING)

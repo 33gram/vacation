@@ -18,9 +18,19 @@ v1.47, `requirements.md` v1.53, раздел 13 п. 51 - решение зака
 `LeaveRequestPermissionError` в 403.
 
 Транзакция и `commit` - на вызывающем. Строки берутся `SELECT ... FOR UPDATE`: параллельные
-согласование/отзыв и две одновременные отмены одной заявки сериализуются. Все отказы наступают ДО
-первой записи, поэтому следа не оставляют. Тексты отказов - без префикса поля: префикс и код ответа
-назначает эндпоинт (`T-M3-21`).
+согласование/отзыв и две одновременные отмены одной заявки сериализуются (тест на двух
+настоящих соединениях - `tests/test_concurrent_withdraw_cancel.py`). Отказы не оставляют СТРОК:
+проверки права, статуса и открытой связанной заявки идут до записи, а отказ маршрута при отмене
+делает `INSERT` внутри `begin_nested` и откатывает его. ГРАНИЦА: откат не возвращает значение
+последовательности `leave_requests_id_seq` (измерено ревью PR #214: 2076 -> 2077) - это не след в
+данных. Тексты отказов - без префикса поля: префикс и код ответа назначает эндпоинт (`T-M3-21`).
+
+ПОРЯДОК ЗАХВАТА СТРОК (инвариант, ревью PR #214): «связанная -> исходная». Так блокирует
+`supersede_original_request`, и так же действует согласование `T-M3-22`, которое сначала обновляет
+связанную заявку и затем зовёт замещение. Встречный порядок «исходная -> связанная» вместе с ним
+даёт взаимную блокировку (построена ревью вручную), поэтому ни одна функция модуля его не берёт:
+отзыв и создание отмены блокируют ОДНУ строку (новая заявка на отмену в момент блокировки
+исходной ещё не существует).
 
 ЦИКЛЫ (условие `T-M3-01`, проверка PR #209): `related_request_id` и `related_kind` задаются ТОЛЬКО
 при создании связанной заявки (`create_cancellation_request`); ни одна функция модуля не
@@ -45,7 +55,6 @@ from app.models.leave_request import (
     CANCELLED,
     PENDING,
     RELATED_CANCELLATION,
-    RELATED_TRANSFER,
     SUPERSEDED,
     LeaveRequest,
 )
@@ -53,9 +62,10 @@ from app.modules.approvals.routing import create_approval_steps
 from app.modules.requests.service import CreatedLeaveRequest, LeaveRequestError
 
 HR_ADMIN_ROLE = "hr_admin"
-# Виды связи, при согласовании которых исходная заявка становится `superseded`. Продление
-# (`extension`) - правило `T-M3-11`: будет ли исходная замещена, решает она.
-SUPERSEDING_KINDS = (RELATED_CANCELLATION, RELATED_TRANSFER)
+# Виды связи, при согласовании которых исходная заявка становится `superseded`. Только отмена:
+# у переноса пока нет писателя - `T-M3-08` вернёт его сюда вместе со своим тестом замещения;
+# продление (`extension`) - правило `T-M3-11`: будет ли исходная замещена, решает она.
+SUPERSEDING_KINDS = (RELATED_CANCELLATION,)
 
 
 class LeaveRequestPermissionError(Exception):
@@ -163,19 +173,33 @@ async def create_cancellation_request(
     return CreatedLeaveRequest(request=cancellation, steps=steps)
 
 
-async def supersede_original_request(session: AsyncSession, related: LeaveRequest) -> LeaveRequest:
+async def supersede_original_request(
+    session: AsyncSession, related: LeaveRequest
+) -> LeaveRequest:
     """`approved` -> `superseded` исходной заявки. Зовёт `T-M3-22` в одной транзакции с
-    `pending` -> `approved` связанной (`related` - уже согласованная). Возврат дней - `T-M3-34`."""
-    if related.related_request_id is None or related.related_kind is None:
+    `pending` -> `approved` связанной. Возврат дней - `T-M3-34`.
+
+    Статусу переданного объекта НЕ верит: перечитывает СВЯЗАННУЮ строку `FOR UPDATE` и проверяет
+    статус по прочитанному. Вызывающему, уже обновившему эту строку в своей транзакции, повторная
+    блокировка ничего не стоит; вызывающий, не блокировавший её, получает громкий отказ вместо
+    замещения по устаревшему статусу. Порядок захвата - «связанная -> исходная» (докстринг
+    модуля)."""
+    if related.id is None:
+        raise SupersedeError("Связанная заявка не записана: замещать нечего")
+    try:
+        current = await _lock_request(session, related.id)
+    except LeaveRequestError as error:
+        raise SupersedeError(f"Связанной заявки {related.id} нет") from error
+    if current.related_request_id is None or current.related_kind is None:
         raise SupersedeError("Заявка не связанная: замещать нечего")
-    if related.related_kind not in SUPERSEDING_KINDS:
+    if current.related_kind not in SUPERSEDING_KINDS:
         raise SupersedeError(
-            f"Вид связи «{related.related_kind}» исходную заявку не замещает (правило продления - "
-            "T-M3-11)"
+            f"Вид связи «{current.related_kind}» исходную заявку пока не замещает: правило "
+            "переноса - T-M3-08, продления - T-M3-11"
         )
-    if related.status != APPROVED:
+    if current.status != APPROVED:
         raise SupersedeError("Исходная заменяется только после согласования связанной заявки")
-    original = await _lock_request(session, related.related_request_id)
+    original = await _lock_request(session, current.related_request_id)
     if original.status != APPROVED:
         raise SupersedeError(
             f"Исходная заявка {original.id} не согласована (статус «{original.status}»): "

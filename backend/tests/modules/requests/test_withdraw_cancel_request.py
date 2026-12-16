@@ -621,9 +621,13 @@ async def test_supersede_refuses_a_cancellation_that_is_not_approved(db_session)
     assert original.status == "approved"
 
 
-async def test_supersede_refuses_a_request_without_a_link_and_the_extension_kind(
-    db_session,
+@pytest.mark.parametrize("related_kind", ["transfer", "extension"])
+async def test_supersede_refuses_a_request_without_a_link_and_the_kinds_without_a_rule(
+    db_session, related_kind
 ) -> None:
+    # Замещает исходную пока только отмена. Перенос вернёт в перечень `T-M3-08` вместе со своим
+    # тестом замещения - тогда случай `[transfer]` ЭТОГО теста покраснеет, так и задумано;
+    # продление решает `T-M3-11`.
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
     plain = await _approved(db_session, ctx, kind)
@@ -631,12 +635,41 @@ async def test_supersede_refuses_a_request_without_a_link_and_the_extension_kind
         await supersede_original_request(db_session, plain)
 
     original = await _approved(db_session, ctx, kind)
-    extension = await _approved(db_session, ctx, kind)
-    extension.related_request_id = original.id
-    extension.related_kind = "extension"
+    related = await _approved(db_session, ctx, kind)
+    related.related_request_id = original.id
+    related.related_kind = related_kind
     await db_session.flush()
-    with pytest.raises(SupersedeError, match="T-M3-11"):
-        await supersede_original_request(db_session, extension)
+    with pytest.raises(SupersedeError) as excinfo:
+        await supersede_original_request(db_session, related)
+    assert "T-M3-08" in str(excinfo.value) and "T-M3-11" in str(excinfo.value)
+    await db_session.refresh(original)
+    assert original.status == "approved"
+
+
+async def test_supersede_rereads_the_related_request_instead_of_trusting_the_object(
+    db_session,
+) -> None:
+    # Находка 1а ревью PR #214: объект со статусом `approved`, которого нет в базе (вызывающий не
+    # обновил и не заблокировал строку), - громкий отказ, а не замещение по устаревшему статусу.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    cancellation = (
+        await create_cancellation_request(
+            db_session, original.id, actor=await _acc(db_session, ctx.own_account_id)
+        )
+    ).request
+    stale = LeaveRequest(
+        id=cancellation.id,
+        employee_id=cancellation.employee_id,
+        related_request_id=original.id,
+        related_kind="cancellation",
+        status="approved",  # в базе - `pending`
+    )
+
+    with pytest.raises(SupersedeError, match="согласования связанной"):
+        await supersede_original_request(db_session, stale)
+
     await db_session.refresh(original)
     assert original.status == "approved"
 

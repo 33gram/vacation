@@ -897,14 +897,19 @@ async def test_the_reverse_count_by_the_last_day_exactly_is_still_accepted(db_se
 # --- резерв и связанные заявки (T-M3-06/07/08/11 решат правило) -------------------------------
 
 
-async def test_a_pending_related_request_makes_the_reserve_refuse_loudly(db_session) -> None:
+@pytest.mark.parametrize("related_kind", ["transfer", "extension"])
+async def test_a_pending_related_request_makes_the_reserve_refuse_loudly(
+    db_session, related_kind
+) -> None:
+    # Правило участия переноса (`T-M3-08`) и продления (`T-M3-11`) ещё не решено: отказ остаётся
+    # громким. Для ОТМЕНЫ оно решено (`T-M3-07`, `plan.md` §4 v1.47) - тест ниже.
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
     await give_balance(db_session, ctx, kind, 56)
     first = await _submit(db_session, ctx, kind)
     related = await _submit(db_session, ctx, kind, confirm_balance_overrun=True)
     related.request.related_request_id = first.request.id
-    related.request.related_kind = "transfer"
+    related.request.related_kind = related_kind
     await db_session.flush()
 
     with pytest.raises(ReservationRuleMissingError) as excinfo:
@@ -912,8 +917,24 @@ async def test_a_pending_related_request_makes_the_reserve_refuse_loudly(db_sess
     with pytest.raises(ReservationRuleMissingError):
         await _submit(db_session, ctx, kind, days=1)
 
-    for adressee in ("T-M3-06", "T-M3-07", "T-M3-08", "T-M3-11"):
+    for adressee in ("T-M3-06", "T-M3-08", "T-M3-11"):
         assert adressee in str(excinfo.value)
+
+
+async def test_a_pending_cancellation_does_not_make_the_reserve_refuse_and_holds_no_days(
+    db_session,
+) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    await give_balance(db_session, ctx, kind, 56)
+    first = await _submit(db_session, ctx, kind)
+    related = await _submit(db_session, ctx, kind, days=7, confirm_balance_overrun=True)
+    related.request.related_request_id = first.request.id
+    related.request.related_kind = "cancellation"
+    await db_session.flush()
+
+    # держит только обычная заявка на 28 дней; отмена на 7 дней в сумму не входит
+    assert await reserved_quantity(db_session, ctx.employee_id, kind.id) == Decimal(28)
 
 
 async def test_a_related_request_that_is_not_pending_does_not_stop_the_reserve(db_session) -> None:

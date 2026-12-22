@@ -14,6 +14,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import func, select, text
 
+from app.models.account import Account
 from app.models.approval_step import ApprovalStep
 from app.models.employee import Employee
 from app.models.leave_request import LeaveRequest
@@ -59,7 +60,9 @@ def _payload(ctx: Ctx, kind, *, days: int = 28, **extra) -> LeaveRequestCreate:
 
 async def _submit(session, ctx: Ctx, kind, *, days: int = 28, **extra):
     return await create_leave_request(
-        session, _payload(ctx, kind, days=days, **extra), actor_account_id=ctx.hr_account_id
+        session,
+        _payload(ctx, kind, days=days, **extra),
+        actor=await session.get_one(Account, ctx.hr_account_id),
     )
 
 
@@ -238,7 +241,7 @@ async def test_the_quantity_is_counted_by_the_rule_of_the_kind(
             start_date=D(2026, 5, 1),
             end_date=D(2026, 5, 5),
         ),
-        actor_account_id=ctx.hr_account_id,
+        actor=await db_session.get_one(Account, ctx.hr_account_id),
     )
 
     assert created.request.quantity == Decimal(expected)
@@ -259,7 +262,7 @@ async def test_a_period_over_the_turn_of_the_year_is_counted_over_both_years(db_
             start_date=D(2026, 12, 31),
             end_date=D(2027, 1, 4),
         ),
-        actor_account_id=ctx.hr_account_id,
+        actor=await db_session.get_one(Account, ctx.hr_account_id),
     )
 
     assert created.request.quantity == Decimal(2)
@@ -325,7 +328,7 @@ async def test_a_days_kind_refuses_both_forms_together_and_neither(db_session) -
             LeaveRequestCreate(
                 employee_id=ctx.employee_id, leave_type_id=kind.id, start_date=START
             ),
-            actor_account_id=ctx.hr_account_id,
+            actor=await db_session.get_one(Account, ctx.hr_account_id),
         )
     assert await _count(db_session, LeaveRequest) == 0
 
@@ -340,7 +343,7 @@ async def _submit_by_count(session, ctx, kind, quantity, *, start=START, **extra
             quantity=quantity,
             **extra,
         ),
-        actor_account_id=ctx.hr_account_id,
+        actor=await session.get_one(Account, ctx.hr_account_id),
     )
 
 
@@ -465,7 +468,7 @@ async def test_a_period_without_a_counted_day_is_refused(db_session) -> None:
                 start_date=D(2026, 5, 2),
                 end_date=D(2026, 5, 3),
             ),
-            actor_account_id=ctx.hr_account_id,
+            actor=await db_session.get_one(Account, ctx.hr_account_id),
         )
 
 
@@ -520,10 +523,12 @@ async def test_a_business_trip_needs_the_place_and_the_purpose(db_session) -> No
     ctx = await make_ctx(db_session)
     kind = await kind_by_code(db_session, "business_trip")
 
-    with pytest.raises(LeaveRequestError, match="место и цель"):
+    with pytest.raises(LeaveRequestError) as both:
         await _submit(db_session, ctx, kind, days=3)
-    with pytest.raises(LeaveRequestError, match="место и цель"):
+    assert [field for field, _ in both.value.problems] == ["trip_destination", "trip_purpose"]
+    with pytest.raises(LeaveRequestError, match="Цель командировки: нужно указать") as one:
         await _submit(db_session, ctx, kind, days=3, trip_destination="Казань")
+    assert [field for field, _ in one.value.problems] == ["trip_purpose"]
     created = await _submit(
         db_session, ctx, kind, days=3, trip_destination="Казань", trip_purpose="Переговоры"
     )
@@ -562,7 +567,7 @@ async def test_the_values_are_stored_normalized(db_session) -> None:
 
     assert created.request.trip_destination == "Казань"
     assert created.request.trip_purpose == "Переговоры"
-    assert clean_text(None, what="x") is None
+    assert clean_text(None, what="x", field="document_number") is None
 
 
 async def test_an_empty_document_number_is_accepted_at_the_submission(db_session) -> None:
@@ -654,7 +659,9 @@ async def test_a_request_that_cannot_be_submitted_is_refused_and_writes_nothing(
         payload = payload.model_copy(update={"end_date": START - datetime.timedelta(days=1)})
 
     with pytest.raises(LeaveRequestError):
-        await create_leave_request(db_session, payload, actor_account_id=ctx.hr_account_id)
+        await create_leave_request(
+            db_session, payload, actor=await db_session.get_one(Account, ctx.hr_account_id)
+        )
 
     assert await _count(db_session, LeaveRequest) == 0
 
@@ -882,7 +889,7 @@ async def test_the_direct_count_at_the_limit_of_dates_does_not_overflow(db_sessi
             employee_id=ctx.employee_id, leave_type_id=all_kind.id,
             start_date=D(9999, 12, 30), end_date=D(9999, 12, 31),
         ),
-        actor_account_id=ctx.hr_account_id,
+        actor=await db_session.get_one(Account, ctx.hr_account_id),
     )
     by_none = await create_leave_request(
         db_session,
@@ -890,7 +897,7 @@ async def test_the_direct_count_at_the_limit_of_dates_does_not_overflow(db_sessi
             employee_id=ctx.employee_id, leave_type_id=none_kind.id,
             start_date=D(9999, 12, 20), end_date=D(9999, 12, 31),
         ),
-        actor_account_id=ctx.hr_account_id,
+        actor=await db_session.get_one(Account, ctx.hr_account_id),
     )
 
     assert by_all.request.quantity == Decimal(2)

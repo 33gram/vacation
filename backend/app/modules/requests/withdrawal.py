@@ -8,6 +8,8 @@ v1.47, `requirements.md` v1.53, раздел 13 п. 51 - решение зака
   шаг руководителя уже закрыт, а шаг HR нет: `FR-REQ-003` говорит про статус, а не про шаги.
 - `create_cancellation_request` - ОТМЕНА согласованной: НОВАЯ связанная заявка
   (`related_kind = 'cancellation'`) по маршруту заново; исходная НЕ меняется.
+- `cancel_leave_request` - одно действие «отменить» для эндпоинта `/cancel`: по статусу,
+  прочитанному ПОД блокировкой, выбирает отзыв или заявку на отмену.
 - `supersede_original_request` - `approved` -> `superseded` исходной при согласовании связанной;
   ВЛАДЕЛЕЦ перехода - эта задача, ЗОВЁТ её `T-M3-22` в той же транзакции, что и
   `pending` -> `approved` связанной заявки.
@@ -69,18 +71,19 @@ from app.models.leave_request import (
     LeaveRequest,
 )
 from app.modules.approvals.routing import create_approval_steps
-from app.modules.requests.service import CreatedLeaveRequest, LeaveRequestError
+from app.modules.requests.service import (
+    HR_ADMIN_ROLE,
+    CreatedLeaveRequest,
+    LeaveRequestError,
+    LeaveRequestNotFoundError,
+    LeaveRequestPermissionError,
+    LeaveRequestStateError,
+)
 
-HR_ADMIN_ROLE = "hr_admin"
 # Виды связи, при согласовании которых исходная заявка становится `superseded`: отмена и перенос
 # (`transfer.py`). Продление (`extension`) - правило `T-M3-11`: будет ли исходная замещена, решает
 # она.
 SUPERSEDING_KINDS = (RELATED_CANCELLATION, RELATED_TRANSFER)
-
-
-class LeaveRequestPermissionError(Exception):
-    """Действие не вправе выполнять эта учётная запись (п. 51). Эндпоинт (`T-M3-21`) отвечает 404,
-    одинаково с «Заявка не найдена», и текст ответа эти случаи не различает."""
 
 
 class SupersedeError(RuntimeError):
@@ -108,7 +111,7 @@ async def lock_request(session: AsyncSession, request_id: int) -> LeaveRequest:
         )
     ).scalar_one_or_none()
     if row is None:
-        raise LeaveRequestError("Заявка не найдена")
+        raise LeaveRequestNotFoundError("Заявка не найдена")
     return row
 
 
@@ -116,7 +119,7 @@ def require_absence(request: LeaveRequest) -> None:
     """Заявка на ОТМЕНУ отсутствием не является, даже согласованная (статус тот же `approved`,
     `plan.md` §4 v1.51): отменять и переносить нечего. Согласованный перенос - отсутствие."""
     if request.related_kind == RELATED_CANCELLATION:
-        raise LeaveRequestError(
+        raise LeaveRequestStateError(
             "Заявка на отмену - не отсутствие: её нельзя ни отменить, ни перенести"
         )
 
@@ -131,7 +134,7 @@ async def refuse_open_related(session: AsyncSession, original: LeaveRequest) -> 
         .limit(1)
     )
     if open_related is not None:
-        raise LeaveRequestError(
+        raise LeaveRequestStateError(
             "По этой заявке уже есть связанная заявка на согласовании (отмена или перенос): "
             "дождитесь её решения или отзовите её"
         )
@@ -153,7 +156,7 @@ async def withdraw_leave_request(
             "Отозвать заявку вправе сотрудник, чьё это отсутствие, и HR-администратор"
         )
     if request.status != PENDING:
-        raise LeaveRequestError("Отозвать можно только заявку в статусе «На согласовании»")
+        raise LeaveRequestStateError("Отозвать можно только заявку в статусе «На согласовании»")
     request.status = CANCELLED
     request.withdrawn_by_account_id = actor.id
     request.withdrawn_at = now or utcnow()
@@ -179,7 +182,9 @@ async def create_cancellation_request(
             "Инициировать отмену вправе сотрудник, чьё это отсутствие, и HR-администратор"
         )
     if original.status != APPROVED:
-        raise LeaveRequestError("Отменить через заявку на отмену можно только согласованную заявку")
+        raise LeaveRequestStateError(
+            "Отменить через заявку на отмену можно только согласованную заявку"
+        )
     require_absence(original)
     await refuse_open_related(session, original)
     cancellation = LeaveRequest(
@@ -199,6 +204,33 @@ async def create_cancellation_request(
         await session.flush()
         steps = await create_approval_steps(session, cancellation, now=now or utcnow())
     return CreatedLeaveRequest(request=cancellation, steps=steps)
+
+
+async def cancel_leave_request(
+    session: AsyncSession,
+    request_id: int,
+    *,
+    actor: Account,
+    now: datetime.datetime | None = None,
+) -> LeaveRequest:
+    """`/cancel` (`plan.md` §4 v1.53): `pending` - отзыв, `approved` - заявка на отмену. Развилка
+    идёт по статусу ПОД блокировкой: по чтению до неё заявка, согласованная тем временем другим
+    запросом, получила бы отказ отзыва вместо заявки на отмену. Возвращает изменённую либо новую
+    связанную заявку. Обе функции ниже блокируют ту же строку ещё раз - в одной транзакции это
+    ничего не ждёт."""
+    request = await lock_request(session, request_id)
+    if not can_withdraw_or_cancel(actor, request):
+        raise LeaveRequestPermissionError(
+            "Отменить заявку вправе сотрудник, чьё это отсутствие, и HR-администратор"
+        )
+    if request.status == PENDING:
+        return await withdraw_leave_request(session, request_id, actor=actor, now=now)
+    if request.status == APPROVED:
+        created = await create_cancellation_request(session, request_id, actor=actor, now=now)
+        return created.request
+    raise LeaveRequestStateError(
+        "Отменить можно только заявку «На согласовании» или согласованную"
+    )
 
 
 async def supersede_original_request(

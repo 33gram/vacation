@@ -17,8 +17,9 @@ v1.52, `requirements.md` v1.56, раздел 13 п. 54-57 - решения за�
 согласующему (`T-M3-27`) зовёт ту же функцию.
 
 Транзакция и `commit` - на вызывающем. Тексты отказов - без префикса поля (его и код ответа
-назначает `T-M3-21`). Отказы календаря (`ProductionCalendarNotLoadedError`,
-`ProductionCalendarGapError`) и маршрута (`Approval*Error`) проходят как при подаче.
+ставит `router.py` по типу отказа и имени поля). Отказы календаря
+(`ProductionCalendarNotLoadedError`, `ProductionCalendarGapError`) и маршрута (`Approval*Error`)
+проходят как при подаче.
 
 ГРАНИЦЫ: исходный отпуск начался между созданием и согласованием переноса - `T-M3-22`; часть не
 менее 14 дней при уменьшении числа дней - `T-M3-06`; реквизиты документа не копируются, их вносит
@@ -29,7 +30,6 @@ v1.52, `requirements.md` v1.56, раздел 13 п. 54-57 - решения за�
 from __future__ import annotations
 
 import datetime
-from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,10 +47,13 @@ from app.modules.business_rules.service import LEAVE_USAGE_DEADLINE_MONTHS, get_
 from app.modules.requests.service import (
     CreatedLeaveRequest,
     LeaveRequestError,
+    LeaveRequestPermissionError,
+    LeaveRequestStateError,
+    format_quantity,
     period_and_quantity,
+    require_not_before_hire,
 )
 from app.modules.requests.withdrawal import (
-    LeaveRequestPermissionError,
     can_withdraw_or_cancel,
     lock_request,
     refuse_open_related,
@@ -97,25 +100,28 @@ async def create_transfer_request(
             "Инициировать перенос вправе сотрудник, чьё это отсутствие, и HR-администратор"
         )
     if original.status != APPROVED:
-        raise LeaveRequestError("Перенести можно только согласованную заявку")
+        raise LeaveRequestStateError("Перенести можно только согласованную заявку")
     require_absence(original)
     employee = await session.get_one(Employee, original.employee_id)
     if employee.employment_status == "terminated":
         # Перенос создаёт новое отсутствие (`FR-EMP-004/1`); исключение п. 52 - только для отмены.
-        raise LeaveRequestError("Сотрудник уволен: перенос отпуска от его имени закрыт")
+        raise LeaveRequestStateError("Сотрудник уволен: перенос отпуска от его имени закрыт")
     leave_type = await session.get_one(LeaveType, original.leave_type_id)
     # `is_active` не проверяется намеренно: право на отпуск уже согласовано.
     if leave_type.code not in TRANSFERABLE_CODES:
-        raise LeaveRequestError(
+        raise LeaveRequestStateError(
             "Этот вид отсутствия не переносится: даты меняют отменой заявки и подачей новой"
         )
     today = await business_today(session)
     if original.start_date <= today:
-        raise LeaveRequestError("Отпуск уже начался: перенести можно только не начавшийся отпуск")
+        raise LeaveRequestStateError(
+            "Отпуск уже начался: перенести можно только не начавшийся отпуск"
+        )
     await refuse_open_related(session, original)
 
     if payload.start_date < today:
-        raise LeaveRequestError("Новая дата начала раньше сегодняшнего дня")
+        raise LeaveRequestError("Новая дата начала раньше сегодняшнего дня", field="start_date")
+    require_not_before_hire(employee, payload.start_date)
     end_date, quantity = await period_and_quantity(
         session,
         leave_type,
@@ -127,8 +133,10 @@ async def create_transfer_request(
         raise LeaveRequestError("Новый период совпадает с исходным: переносить нечего")
     if quantity > original.quantity:
         raise LeaveRequestError(
-            f"Дней в переносе ({_days(quantity)}) больше, чем в исходной заявке "
-            f"({_days(original.quantity)}): дополнительные дни подаются отдельной заявкой"
+            f"Дней в переносе ({format_quantity(quantity)}) больше, чем в исходной заявке "
+            f"({format_quantity(original.quantity)}): дополнительные дни подаются отдельной "
+            "заявкой",
+            field="quantity" if payload.quantity is not None else "end_date",
         )
     last_day = await usage_deadline(session, original)
     if last_day is not None and end_date > last_day and not payload.confirm_deadline_overrun:
@@ -154,11 +162,6 @@ async def create_transfer_request(
     return CreatedLeaveRequest(request=transfer, steps=steps)
 
 
-def _days(quantity: Decimal) -> str:
-    """Число дней для текста: из базы приходит `14.00`, из расчёта - `15`; вид один, без нулей."""
-    return f"{quantity.normalize():f}"
-
-
 async def usage_deadline(session: AsyncSession, request: LeaveRequest) -> datetime.date | None:
     """Последний день, в который отпуск ещё можно использовать (`BR-6`): конец рабочего года
     (исключительно) + `leave_usage_deadline_months` месяцев - 1 день. `None` - у вида срока нет.
@@ -175,7 +178,7 @@ async def usage_deadline(session: AsyncSession, request: LeaveRequest) -> dateti
     try:
         _, year_end = await get_working_year(session, request.employee_id, first_start)
     except BalanceEntryError as error:
-        raise LeaveRequestError(
+        raise LeaveRequestStateError(
             f"Рабочий год отпуска не определён, срок использования не проверить: {error} "
             "Проверьте дату приёма в карточке сотрудника (обратитесь к HR)"
         ) from error

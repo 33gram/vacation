@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 from decimal import Decimal
 
+from app.models.account import Account
 from app.modules.requests.service import create_leave_request
 from app.schemas.leave_request import LeaveRequestCreate
 from tests.modules.auth.factories import bearer_header, make_account
@@ -35,7 +36,7 @@ async def _submit(db_session, ctx, kind, days: int, **extra):
             end_date=START + datetime.timedelta(days=days - 1),
             **extra,
         ),
-        actor_account_id=ctx.hr_account_id,
+        actor=await db_session.get_one(Account, ctx.hr_account_id),
     )
 
 

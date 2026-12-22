@@ -646,7 +646,7 @@ async def test_a_pending_transfer_does_not_change_what_is_available(db_session) 
                     start_date=D(2027, 1, 11),
                     quantity=300,
                 ),
-                actor_account_id=ctx.hr_account_id,
+                actor=await db_session.get_one(Account, ctx.hr_account_id),
             )
         return excinfo.value.available
 

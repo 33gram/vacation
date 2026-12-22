@@ -185,9 +185,15 @@ async def create_approval_steps(
     """Создаёт ВСЕ шаги заявки сразу (в транзакции вызывающего, без commit): `step_order` подряд от
     1, `assigned_at` только у первого (момент создания), `approver_role` копируется из маршрута;
     у шага `manager` адресат - `employees.manager_id` сотрудника, на чьё отсутствие заявка, у шага
-    `hr_admin` адресата нет. Вершине иерархии (`manager_id` пуст) шаг `manager` не создаётся, шаг
-    HR получает `step_order = 1`. Не нашёлся маршрут или он испорчен - исключение, ни одной строки
-    не записано."""
+    `hr_admin` адресата нет. Шаг `manager` не создаётся, и шаг HR получает `step_order = 1` и
+    `assigned_at`, в двух случаях: вершина иерархии (`manager_id` пуст) и сотрудник, уволенный к
+    моменту создания шагов (`requirements.md` v1.55, раздел 13 п. 53, решение заказчика от
+    22.12.2026). Второй случай на деле - заявка на отмену его согласованной заявки (`T-M3-07`):
+    подачу новой от имени уволенного закрывает `create_leave_request` (`FR-EMP-004/1`). Причина:
+    руководитель уволенного может быть уволен следом, вышестоящего может не быть, и шаг `manager`
+    не закрыл бы никто. ГРАНИЦА: правило действует только здесь, при СОЗДАНИИ шагов; шаги,
+    созданные до увольнения, не меняются (выход - отозвать заявку и создать заново). Не нашёлся
+    маршрут или он испорчен - исключение, ни одной строки не записано."""
     employee = await session.get(Employee, leave_request.employee_id)
     if employee is None:
         raise EmployeeNotFoundError(f"Сотрудника {leave_request.employee_id} нет")
@@ -197,9 +203,10 @@ async def create_approval_steps(
         department_id=employee.department_id,
     )
     moment = now if now is not None else utcnow()
+    without_manager = employee.manager_id is None or employee.employment_status == "terminated"
     steps: list[ApprovalStep] = []
     for role in route.roles:
-        if role == ROLE_MANAGER and employee.manager_id is None:
+        if role == ROLE_MANAGER and without_manager:
             continue
         steps.append(
             ApprovalStep(

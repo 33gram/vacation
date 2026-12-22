@@ -21,6 +21,7 @@ from app.models.approval_step import STEP_APPROVED, ApprovalStep
 from app.models.leave_balance_entry import LeaveBalanceEntry
 from app.models.leave_request import LeaveRequest
 from app.modules.approvals.routing import ApprovalRouteNotFoundError
+from app.modules.employees.employee_service import deactivate_employee
 from app.modules.requests.reservation import reserved_quantity
 from app.modules.requests.service import LeaveRequestError, create_leave_request
 from app.modules.requests.withdrawal import (
@@ -31,6 +32,7 @@ from app.modules.requests.withdrawal import (
     supersede_original_request,
     withdraw_leave_request,
 )
+from app.schemas.employee import EmployeeDeactivate
 from app.schemas.leave_request import LeaveRequestCreate
 from tests.modules.auth.factories import make_account
 from tests.modules.requests.helpers import (
@@ -506,7 +508,7 @@ async def test_the_cancellation_of_a_terminated_employee_request_is_allowed(
     assert created.request.status == "pending"
     assert created.request.related_kind == "cancellation"
     assert created.request.related_request_id == original.id
-    assert [s.approver_role for s in created.steps] == ["manager", "hr_admin"]
+    assert [s.approver_role for s in created.steps] == ["hr_admin"]  # п. 53, раздел ниже
 
 
 async def test_a_new_request_for_a_terminated_employee_stays_refused_after_a_cancellation(
@@ -526,6 +528,102 @@ async def test_a_new_request_for_a_terminated_employee_stays_refused_after_a_can
         await _pending(db_session, ctx, kind)
 
     assert await _snapshot(db_session) == before
+
+
+# --- маршрут отмены по уволенному: только HR (п. 53, `FR-APPR-001`) ---------------------------
+
+
+async def _deactivate(session, ctx: Ctx, employee_id: int) -> None:
+    """Настоящая деактивация (`FR-EMP-004`), а не правка статуса: она же проверяет, что у
+    увольняемого руководителя не осталось активных подчинённых."""
+    await deactivate_employee(
+        session,
+        employee_id,
+        EmployeeDeactivate(termination_date=datetime.date(2026, 6, 1)),
+        actor_account_id=ctx.hr_account_id,
+    )
+
+
+async def _cancellation_steps(session, ctx: Ctx, original: LeaveRequest) -> list[ApprovalStep]:
+    created = await create_cancellation_request(
+        session, original.id, actor=await _acc(session, ctx.hr_account_id), now=NOW
+    )
+    return list(
+        (
+            await session.execute(
+                select(ApprovalStep)
+                .where(ApprovalStep.leave_request_id == created.request.id)
+                .order_by(ApprovalStep.step_order)
+            )
+        ).scalars()
+    )
+
+
+def _shape(steps: list[ApprovalStep]) -> list[tuple]:
+    return [(s.step_order, s.approver_role, s.approver_employee_id, s.assigned_at) for s in steps]
+
+
+async def test_the_cancellation_of_an_employee_whose_manager_was_terminated_too_goes_to_hr_only(
+    db_session,
+) -> None:
+    # Сценарий проверки PR #214: уволен E, следом его руководитель M (вышестоящего у M нет,
+    # активных подчинённых после E не осталось - деактивация пропускает). Шаг `manager` у M
+    # закрыть некому, поэтому его нет: один шаг HR, первый и назначенный.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    await _manager_account(db_session, ctx)
+    await _deactivate(db_session, ctx, ctx.employee_id)
+    await _deactivate(db_session, ctx, ctx.manager_id)
+
+    steps = await _cancellation_steps(db_session, ctx, original)
+
+    assert _shape(steps) == [(1, "hr_admin", None, NOW)]
+
+
+async def test_the_cancellation_of_a_terminated_employee_goes_to_hr_only_while_the_manager_works(
+    db_session,
+) -> None:
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    await _deactivate(db_session, ctx, ctx.employee_id)
+
+    steps = await _cancellation_steps(db_session, ctx, original)
+
+    assert _shape(steps) == [(1, "hr_admin", None, NOW)]
+
+
+async def test_the_cancellation_of_a_working_employee_keeps_the_manager_step(db_session) -> None:
+    # Негативный контроль: исключение п. 53 не задевает работающего сотрудника.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+
+    steps = await _cancellation_steps(db_session, ctx, original)
+
+    assert _shape(steps) == [(1, "manager", ctx.manager_id, NOW), (2, "hr_admin", None, None)]
+
+
+async def test_a_cancellation_created_before_the_termination_is_withdrawn_and_recreated_for_hr(
+    db_session,
+) -> None:
+    # ГРАНИЦА п. 53: правило действует при создании шагов. Отмена, созданная до увольнения,
+    # сохраняет шаг руководителя; выход - HR отзывает её и создаёт заново.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    hr = await _acc(db_session, ctx.hr_account_id)
+    early = await create_cancellation_request(db_session, original.id, actor=hr, now=NOW)
+    await _manager_account(db_session, ctx)
+    await _deactivate(db_session, ctx, ctx.employee_id)
+    await _deactivate(db_session, ctx, ctx.manager_id)
+    assert [s.approver_role for s in early.steps] == ["manager", "hr_admin"]  # не пересозданы
+
+    await withdraw_leave_request(db_session, early.request.id, actor=hr, now=NOW)
+    steps = await _cancellation_steps(db_session, ctx, original)
+
+    assert _shape(steps) == [(1, "hr_admin", None, NOW)]
 
 
 async def test_a_route_failure_leaves_no_cancellation_and_no_steps(db_session) -> None:

@@ -38,6 +38,7 @@ _PATH_PARAM_SAMPLES = {
     "department_id": "999999",
     "employee_id": "999999",
     "leave_type_id": "999999",
+    "request_id": "999999",
 }
 
 

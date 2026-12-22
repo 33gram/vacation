@@ -1,0 +1,257 @@
+"""Отзыв и отмена заявки на двух НАСТОЯЩИХ соединениях (T-M3-07, находка 1б ревью PR #214,
+замечания S1, S2, S4 проверки PR #214).
+
+Фикстура `db_session` здесь не годится: она обёрнута в одну откатываемую транзакцию, и второго
+участника с собственной транзакцией у неё нет. Поэтому - отдельный движок с пулом на всех
+участников, данные коммитятся, а все естественные ключи несут уникальный маркер прогона; очистка в
+`finally` ищет строки по маркеру, а не по фиксированным значениям (уроки
+`test_concurrent_employee_duplicates.py`).
+
+ФОРМА ТЕСТА - не барьер образца. Проверка «открытая связанная заявка» стоит ПОСЛЕ
+`SELECT ... FOR UPDATE`, и второй участник до барьера не дошёл бы: он ждёт на блокировке, барьер
+заклинил бы сам себя. Поэтому две фазы: A выполняет действие и НЕ коммитит; B запускается задачей
+на своём соединении и первым делом сообщает свой `pg_backend_pid()`; третье соединение опрашивает
+`pg_blocking_pids(<pid B>)`, пока там не появится pid A, - это ДОКАЗАТЕЛЬСТВО, что B ждёт именно
+блокировку, которую держит A, а не наблюдение «за N секунд не завершилась». Только после этого A
+коммитит, и B обязана получить отказ. B завершилась раньше - немедленный отказ теста; за
+`LOCK_DEADLINE_SECONDS` блокировки нет - тоже отказ, а не продолжение.
+
+ЧТО ДОКАЗЫВАЕТ КАЖДЫЙ СЛУЧАЙ (замечание S2 проверки):
+- ОТМЕНА против отмены: `FOR UPDATE` исходной доказывает само ОЖИДАНИЕ - без него B ничего не
+  ждёт (чтение без блокировки, `INSERT` новой строки), не видит незакоммиченную заявку A и
+  создаёт вторую связанную.
+- ОТЗЫВ против согласования: B ждёт строку, которую держит `UPDATE` A, и БЕЗ `FOR UPDATE` тоже -
+  её собственный `UPDATE` ждёт сам. Здесь `FOR UPDATE` доказывает ИСХОД: под блокировкой B
+  читает статус после коммита A и отказывает, а без неё проверяет статус по чтению до ожидания и
+  перезаписывает `approved` на `cancelled`. Согласование изображено `UPDATE` статуса, то есть
+  только последним шагом `T-M3-22`: доказано поведение отзыва, а не `T-M3-22`.
+
+ГРАНИЦА ОЧИСТКИ (замечание S4): при жёстком завершении процесса между коммитом подготовки и
+`finally` строки с префиксом `WCR-` (табельные номера, `wcr-hr-` у логина) остаются в локальной
+базе и краснят тесты, которые считают `approval_steps` по всей таблице; лечится удалением строк с
+этим префиксом вручную. Чистить по префиксу в самом тесте нельзя: это удалило бы строки
+параллельного прогона этого же файла. CI не задет - там база каждый раз новая.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import uuid
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.config import get_settings
+from app.models.account import Account
+from app.models.approval_step import ApprovalStep
+from app.models.employee import Employee
+from app.models.leave_request import LeaveRequest
+from app.models.leave_type import LeaveType
+from app.modules.requests.service import LeaveRequestError
+from app.modules.requests.withdrawal import create_cancellation_request, withdraw_leave_request
+
+PARTICIPANTS = 3  # одновременно: A, B и наблюдатель; подготовка и очистка - до и после них
+LOCK_DEADLINE_SECONDS = 10.0
+POLL_SECONDS = 0.02
+
+
+@pytest.fixture
+async def factory():
+    engine = create_async_engine(
+        get_settings().database_url, pool_size=PARTICIPANTS, max_overflow=0
+    )
+    try:
+        yield async_sessionmaker(bind=engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
+
+
+async def _seed(factory, marker: str, status: str) -> tuple[int, int, int]:
+    """Руководитель, сотрудник с учётной записью, HR и одна заявка в статусе `status`."""
+    async with factory() as session:
+        manager = Employee(
+            full_name="Конкурентный Руководитель",
+            personnel_number=f"WCR-M-{marker}",
+            position="Руководитель",
+            hire_date=datetime.date(2020, 1, 1),
+            email=f"wcr-m-{marker}@company.local",
+        )
+        session.add(manager)
+        await session.flush()
+        employee = Employee(
+            full_name="Конкурентный Сотрудник",
+            personnel_number=f"WCR-E-{marker}",
+            position="Инженер",
+            hire_date=datetime.date(2020, 1, 1),
+            manager_id=manager.id,
+            email=f"wcr-e-{marker}@company.local",
+        )
+        session.add(employee)
+        await session.flush()
+        own = Account(employee_id=employee.id, auth_type="ldap", role="employee")
+        hr = Account(login=f"wcr-hr-{marker}", auth_type="local", role="hr_admin")
+        session.add_all([own, hr])
+        await session.flush()
+        kind_id = await session.scalar(
+            select(LeaveType.id).where(LeaveType.code == "annual_paid")
+        )
+        request = LeaveRequest(
+            employee_id=employee.id,
+            leave_type_id=kind_id,
+            start_date=datetime.date(2026, 7, 1),
+            end_date=datetime.date(2026, 7, 14),
+            quantity=Decimal(14),
+            status=status,
+            created_by_account_id=hr.id,
+        )
+        session.add(request)
+        await session.commit()
+        return request.id, own.id, hr.id
+
+
+async def _cleanup(factory, marker: str) -> None:
+    async with factory() as session:
+        employee_ids = (
+            await session.scalars(
+                select(Employee.id).where(Employee.personnel_number.like(f"WCR-%-{marker}"))
+            )
+        ).all()
+        if employee_ids:
+            request_ids = select(LeaveRequest.id).where(LeaveRequest.employee_id.in_(employee_ids))
+            await session.execute(
+                delete(ApprovalStep).where(ApprovalStep.leave_request_id.in_(request_ids))
+            )
+            await session.execute(
+                delete(LeaveRequest).where(
+                    LeaveRequest.employee_id.in_(employee_ids),
+                    LeaveRequest.related_request_id.is_not(None),
+                )
+            )
+            await session.execute(
+                delete(LeaveRequest).where(LeaveRequest.employee_id.in_(employee_ids))
+            )
+        await session.execute(
+            delete(Account).where(
+                or_(Account.employee_id.in_(employee_ids), Account.login == f"wcr-hr-{marker}")
+            )
+        )
+        await session.execute(
+            delete(Employee).where(Employee.id.in_(employee_ids), Employee.manager_id.is_not(None))
+        )
+        await session.execute(delete(Employee).where(Employee.id.in_(employee_ids)))
+        await session.commit()
+
+
+async def _backend_pid(session) -> int:
+    return await session.scalar(select(func.pg_backend_pid()))
+
+
+async def _wait_until_blocked_by(
+    factory, task: asyncio.Task, b_pid: asyncio.Future, a_pid: int
+) -> None:
+    """Опрашивает с третьего соединения `pg_blocking_pids(<pid B>)`, пока там не появится pid A.
+    B завершилась раньше - немедленный отказ; блокировки нет за `LOCK_DEADLINE_SECONDS` - отказ,
+    а не продолжение."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + LOCK_DEADLINE_SECONDS
+    async with factory() as monitor:
+        while True:
+            if task.done():
+                pytest.fail(
+                    "B завершилась, не встав на блокировку строки, которую держит A "
+                    "(строка не блокируется или блокируется не там)"
+                )
+            if b_pid.done():
+                blockers = await monitor.scalar(select(func.pg_blocking_pids(b_pid.result())))
+                if a_pid in blockers:
+                    return
+            if loop.time() > deadline:
+                pytest.fail(f"за {LOCK_DEADLINE_SECONDS} с B не встала на блокировку A")
+            await asyncio.sleep(POLL_SECONDS)
+
+
+async def _finish(task: asyncio.Task) -> None:
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_two_concurrent_cancellations_of_one_request_yield_exactly_one(factory) -> None:
+    marker = uuid.uuid4().hex[:12]
+    task = None
+    try:
+        original_id, own_id, hr_id = await _seed(factory, marker, "approved")
+        b_pid: asyncio.Future = asyncio.get_running_loop().create_future()
+
+        async def second() -> None:
+            async with factory() as b:
+                b_pid.set_result(await _backend_pid(b))
+                actor = await b.get(Account, own_id)
+                await create_cancellation_request(b, original_id, actor=actor)
+                await b.commit()
+
+        async with factory() as a:
+            a_pid = await _backend_pid(a)
+            await create_cancellation_request(a, original_id, actor=await a.get(Account, hr_id))
+            task = asyncio.create_task(second())
+            await _wait_until_blocked_by(factory, task, b_pid, a_pid)
+            await a.commit()
+
+        with pytest.raises(LeaveRequestError, match="уже есть связанная"):
+            await asyncio.wait_for(task, timeout=10)
+
+        async with factory() as check:
+            related = await check.scalar(
+                select(func.count())
+                .select_from(LeaveRequest)
+                .where(LeaveRequest.related_request_id == original_id)
+            )
+        assert related == 1
+    finally:
+        if task is not None:
+            await _finish(task)
+        await _cleanup(factory, marker)
+
+
+async def test_a_withdrawal_waits_for_a_concurrent_approval_and_refuses(factory) -> None:
+    marker = uuid.uuid4().hex[:12]
+    task = None
+    try:
+        request_id, own_id, _ = await _seed(factory, marker, "pending")
+        b_pid: asyncio.Future = asyncio.get_running_loop().create_future()
+
+        async def withdraw() -> None:
+            async with factory() as b:
+                b_pid.set_result(await _backend_pid(b))
+                actor = await b.get(Account, own_id)
+                await withdraw_leave_request(b, request_id, actor=actor)
+                await b.commit()
+
+        async with factory() as a:
+            a_pid = await _backend_pid(a)
+            # Только последний шаг транзакции согласования (`T-M3-22`): `pending` -> `approved`
+            # той же строки; остальное, что сделает `T-M3-22`, здесь не изображено.
+            row = await a.get(LeaveRequest, request_id)
+            row.status = "approved"
+            await a.flush()
+            task = asyncio.create_task(withdraw())
+            await _wait_until_blocked_by(factory, task, b_pid, a_pid)
+            await a.commit()
+
+        with pytest.raises(LeaveRequestError, match="На согласовании"):
+            await asyncio.wait_for(task, timeout=10)
+
+        async with factory() as check:
+            row = await check.get(LeaveRequest, request_id)
+            assert (row.status, row.withdrawn_at, row.withdrawn_by_account_id) == (
+                "approved",
+                None,
+                None,
+            )
+    finally:
+        if task is not None:
+            await _finish(task)
+        await _cleanup(factory, marker)

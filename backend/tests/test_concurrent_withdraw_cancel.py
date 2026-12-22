@@ -1,4 +1,5 @@
-"""Отзыв и отмена заявки на двух НАСТОЯЩИХ соединениях (T-M3-07, находка 1б ревью PR #214).
+"""Отзыв и отмена заявки на двух НАСТОЯЩИХ соединениях (T-M3-07, находка 1б ревью PR #214,
+замечания S1, S2, S4 проверки PR #214).
 
 Фикстура `db_session` здесь не годится: она обёрнута в одну откатываемую транзакцию, и второго
 участника с собственной транзакцией у неё нет. Поэтому - отдельный движок с пулом на всех
@@ -9,19 +10,27 @@
 ФОРМА ТЕСТА - не барьер образца. Проверка «открытая связанная заявка» стоит ПОСЛЕ
 `SELECT ... FOR UPDATE`, и второй участник до барьера не дошёл бы: он ждёт на блокировке, барьер
 заклинил бы сам себя. Поэтому две фазы: A выполняет действие и НЕ коммитит; B запускается задачей
-на своём соединении; после короткого сна утверждается, что B ещё не завершилась (она ждёт на
-блокировке строки); A коммитит; B обязана получить отказ. Без `FOR UPDATE` B завершается во время
-сна (или, в случае отзыва, перезаписывает статус после коммита A) - тест краснеет; это его
-негативный контроль, проверенный мутацией (отметка `T-M3-07`).
+на своём соединении и первым делом сообщает свой `pg_backend_pid()`; третье соединение опрашивает
+`pg_blocking_pids(<pid B>)`, пока там не появится pid A, - это ДОКАЗАТЕЛЬСТВО, что B ждёт именно
+блокировку, которую держит A, а не наблюдение «за N секунд не завершилась». Только после этого A
+коммитит, и B обязана получить отказ. B завершилась раньше - немедленный отказ теста; за
+`LOCK_DEADLINE_SECONDS` блокировки нет - тоже отказ, а не продолжение.
 
-ГРАНИЦА: сон - не доказательство ожидания именно на блокировке, а наблюдение «за 0,5 с не
-завершилась»; на очень медленной машине B могла бы просто не успеть начать. Поэтому утверждение
-«ждёт» дополнено исходом после коммита A: отказ B возможен, только если B прочитала строку уже
-ПОСЛЕ коммита A.
+ЧТО ДОКАЗЫВАЕТ КАЖДЫЙ СЛУЧАЙ (замечание S2 проверки):
+- ОТМЕНА против отмены: `FOR UPDATE` исходной доказывает само ОЖИДАНИЕ - без него B ничего не
+  ждёт (чтение без блокировки, `INSERT` новой строки), не видит незакоммиченную заявку A и
+  создаёт вторую связанную.
+- ОТЗЫВ против согласования: B ждёт строку, которую держит `UPDATE` A, и БЕЗ `FOR UPDATE` тоже -
+  её собственный `UPDATE` ждёт сам. Здесь `FOR UPDATE` доказывает ИСХОД: под блокировкой B
+  читает статус после коммита A и отказывает, а без неё проверяет статус по чтению до ожидания и
+  перезаписывает `approved` на `cancelled`. Согласование изображено `UPDATE` статуса, то есть
+  только последним шагом `T-M3-22`: доказано поведение отзыва, а не `T-M3-22`.
 
-Отзыв против согласования: эндпоинта согласования (`T-M3-22`) ещё нет, его транзакция моделируется
-тем, что она обязана делать с заявкой, - `UPDATE` статуса строки `pending` -> `approved` без
-коммита.
+ГРАНИЦА ОЧИСТКИ (замечание S4): при жёстком завершении процесса между коммитом подготовки и
+`finally` строки с префиксом `WCR-` (табельные номера, `wcr-hr-` у логина) остаются в локальной
+базе и краснят тесты, которые считают `approval_steps` по всей таблице; лечится удалением строк с
+этим префиксом вручную. Чистить по префиксу в самом тесте нельзя: это удалило бы строки
+параллельного прогона этого же файла. CI не задет - там база каждый раз новая.
 """
 
 from __future__ import annotations
@@ -44,8 +53,9 @@ from app.models.leave_type import LeaveType
 from app.modules.requests.service import LeaveRequestError
 from app.modules.requests.withdrawal import create_cancellation_request, withdraw_leave_request
 
-PARTICIPANTS = 3  # подготовка/очистка, A, B
-WAIT_SECONDS = 0.5
+PARTICIPANTS = 3  # одновременно: A, B и наблюдатель; подготовка и очистка - до и после них
+LOCK_DEADLINE_SECONDS = 10.0
+POLL_SECONDS = 0.02
 
 
 @pytest.fixture
@@ -135,6 +145,34 @@ async def _cleanup(factory, marker: str) -> None:
         await session.commit()
 
 
+async def _backend_pid(session) -> int:
+    return await session.scalar(select(func.pg_backend_pid()))
+
+
+async def _wait_until_blocked_by(
+    factory, task: asyncio.Task, b_pid: asyncio.Future, a_pid: int
+) -> None:
+    """Опрашивает с третьего соединения `pg_blocking_pids(<pid B>)`, пока там не появится pid A.
+    B завершилась раньше - немедленный отказ; блокировки нет за `LOCK_DEADLINE_SECONDS` - отказ,
+    а не продолжение."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + LOCK_DEADLINE_SECONDS
+    async with factory() as monitor:
+        while True:
+            if task.done():
+                pytest.fail(
+                    "B завершилась, не встав на блокировку строки, которую держит A "
+                    "(строка не блокируется или блокируется не там)"
+                )
+            if b_pid.done():
+                blockers = await monitor.scalar(select(func.pg_blocking_pids(b_pid.result())))
+                if a_pid in blockers:
+                    return
+            if loop.time() > deadline:
+                pytest.fail(f"за {LOCK_DEADLINE_SECONDS} с B не встала на блокировку A")
+            await asyncio.sleep(POLL_SECONDS)
+
+
 async def _finish(task: asyncio.Task) -> None:
     if not task.done():
         task.cancel()
@@ -146,18 +184,20 @@ async def test_two_concurrent_cancellations_of_one_request_yield_exactly_one(fac
     task = None
     try:
         original_id, own_id, hr_id = await _seed(factory, marker, "approved")
+        b_pid: asyncio.Future = asyncio.get_running_loop().create_future()
 
         async def second() -> None:
             async with factory() as b:
+                b_pid.set_result(await _backend_pid(b))
                 actor = await b.get(Account, own_id)
                 await create_cancellation_request(b, original_id, actor=actor)
                 await b.commit()
 
         async with factory() as a:
+            a_pid = await _backend_pid(a)
             await create_cancellation_request(a, original_id, actor=await a.get(Account, hr_id))
             task = asyncio.create_task(second())
-            await asyncio.sleep(WAIT_SECONDS)
-            assert not task.done(), "B не ждала блокировки исходной заявки"
+            await _wait_until_blocked_by(factory, task, b_pid, a_pid)
             await a.commit()
 
         with pytest.raises(LeaveRequestError, match="уже есть связанная"):
@@ -181,21 +221,24 @@ async def test_a_withdrawal_waits_for_a_concurrent_approval_and_refuses(factory)
     task = None
     try:
         request_id, own_id, _ = await _seed(factory, marker, "pending")
+        b_pid: asyncio.Future = asyncio.get_running_loop().create_future()
 
         async def withdraw() -> None:
             async with factory() as b:
+                b_pid.set_result(await _backend_pid(b))
                 actor = await b.get(Account, own_id)
                 await withdraw_leave_request(b, request_id, actor=actor)
                 await b.commit()
 
         async with factory() as a:
-            # Транзакция согласования (`T-M3-22`): `pending` -> `approved` той же строки.
+            a_pid = await _backend_pid(a)
+            # Только последний шаг транзакции согласования (`T-M3-22`): `pending` -> `approved`
+            # той же строки; остальное, что сделает `T-M3-22`, здесь не изображено.
             row = await a.get(LeaveRequest, request_id)
             row.status = "approved"
             await a.flush()
             task = asyncio.create_task(withdraw())
-            await asyncio.sleep(WAIT_SECONDS)
-            assert not task.done(), "отзыв не ждал блокировки заявки"
+            await _wait_until_blocked_by(factory, task, b_pid, a_pid)
             await a.commit()
 
         with pytest.raises(LeaveRequestError, match="На согласовании"):

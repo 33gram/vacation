@@ -291,6 +291,28 @@ async def test_only_a_pending_request_is_withdrawn(db_session, status) -> None:
     assert await _snapshot(db_session) == before
 
 
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [(withdraw_leave_request, "approved"), (create_cancellation_request, "pending")],
+    ids=["withdraw", "cancel"],
+)
+async def test_a_stranger_learns_nothing_about_the_status_of_the_request(
+    db_session, action, status
+) -> None:
+    # Право проверяется ДО статуса: статус здесь для действия негодный, а отказ - по праву.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    request = await _pending(db_session, ctx, kind)
+    request.status = status
+    await db_session.flush()
+    stranger = await make_ctx(db_session)
+
+    with pytest.raises(LeaveRequestPermissionError):
+        await action(
+            db_session, request.id, actor=await _acc(db_session, stranger.own_account_id)
+        )
+
+
 async def test_a_withdrawn_request_is_not_withdrawn_twice(db_session) -> None:
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
@@ -436,6 +458,27 @@ async def test_only_an_approved_request_is_cancelled_through_a_request(db_sessio
         await create_cancellation_request(
             db_session, request.id, actor=await _acc(db_session, ctx.own_account_id)
         )
+
+    assert await _snapshot(db_session) == before
+
+
+async def test_an_approved_cancellation_is_not_an_absence_and_cannot_be_cancelled(
+    db_session,
+) -> None:
+    # Согласованная заявка на отмену имеет статус `approved`, но отсутствием не является
+    # (`FR-REQ-003`, `requirements.md` v1.56): отмена отмены - отказ без следа.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    hr = await _acc(db_session, ctx.hr_account_id)
+    cancellation = (await create_cancellation_request(db_session, original.id, actor=hr)).request
+    cancellation.status = "approved"
+    await db_session.flush()
+    await supersede_original_request(db_session, cancellation)
+    before = await _snapshot(db_session)
+
+    with pytest.raises(LeaveRequestError, match="не отсутствие"):
+        await create_cancellation_request(db_session, cancellation.id, actor=hr)
 
     assert await _snapshot(db_session) == before
 
@@ -719,13 +762,30 @@ async def test_supersede_refuses_a_cancellation_that_is_not_approved(db_session)
     assert original.status == "approved"
 
 
-@pytest.mark.parametrize("related_kind", ["transfer", "extension"])
-async def test_supersede_refuses_a_request_without_a_link_and_the_kinds_without_a_rule(
+@pytest.mark.parametrize("related_kind", ["cancellation", "transfer"])
+async def test_supersede_replaces_the_original_for_the_kinds_with_a_rule(
     db_session, related_kind
 ) -> None:
-    # Замещает исходную пока только отмена. Перенос вернёт в перечень `T-M3-08` вместе со своим
-    # тестом замещения - тогда случай `[transfer]` ЭТОГО теста покраснеет, так и задумано;
-    # продление решает `T-M3-11`.
+    # Перенос вернулся в перечень с `T-M3-08`; полный путь через сервис переноса -
+    # `test_transfer_request.py`.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    related = await _approved(db_session, ctx, kind)
+    related.related_request_id = original.id
+    related.related_kind = related_kind
+    await db_session.flush()
+
+    await supersede_original_request(db_session, related)
+
+    await db_session.refresh(original)
+    assert (original.status, related.status) == ("superseded", "approved")
+
+
+async def test_supersede_refuses_a_request_without_a_link_and_the_kinds_without_a_rule(
+    db_session,
+) -> None:
+    # Замещают исходную отмена и перенос; продление решает `T-M3-11`.
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
     plain = await _approved(db_session, ctx, kind)
@@ -735,11 +795,11 @@ async def test_supersede_refuses_a_request_without_a_link_and_the_kinds_without_
     original = await _approved(db_session, ctx, kind)
     related = await _approved(db_session, ctx, kind)
     related.related_request_id = original.id
-    related.related_kind = related_kind
+    related.related_kind = "extension"
     await db_session.flush()
     with pytest.raises(SupersedeError) as excinfo:
         await supersede_original_request(db_session, related)
-    assert "T-M3-08" in str(excinfo.value) and "T-M3-11" in str(excinfo.value)
+    assert "T-M3-11" in str(excinfo.value) and "T-M3-08" not in str(excinfo.value)
     await db_session.refresh(original)
     assert original.status == "approved"
 

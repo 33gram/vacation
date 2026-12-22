@@ -1,4 +1,5 @@
-"""Входная схема подачи заявки (T-M3-05, `FR-REQ-001`); эндпоинт и ответ - `T-M3-21`.
+"""Входные схемы подачи заявки (T-M3-05, `FR-REQ-001`) и переноса (T-M3-08, `FR-REQ-004`);
+эндпоинты и ответы - `T-M3-21`.
 
 `extra="forbid"`: поле, которого схема не знает, - отказ, а не молчаливое игнорирование. Связанные
 заявки (`related_*`) здесь НЕ принимаются: перенос, продление и отмена - отдельные операции
@@ -40,3 +41,18 @@ class LeaveRequestCreate(BaseModel):
     # Явное подтверждение превышения остатка (`FR-REQ-001`, `requirements.md` §13 п. 49): без
     # превышения значение ни на что не влияет, и в заявке сохраняется ложь.
     confirm_balance_overrun: bool = False
+
+
+class LeaveTransferCreate(BaseModel):
+    """Перенос согласованного отпуска. Вид и сотрудник берутся из исходной заявки, поэтому здесь
+    их нет: `extra="forbid"` отклоняет попытку их передать."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_date: datetime.date
+    # Дата окончания ИЛИ количество дней - ровно одно, как при подаче (проверяет сервис).
+    end_date: datetime.date | None = None
+    quantity: Decimal | None = Field(default=None, max_digits=7, decimal_places=2)
+    # Явное подтверждение выхода за срок использования отпуска (`BR-6`). В базе не хранится:
+    # выход за срок вычисляется из дат (`requests/transfer.usage_deadline`).
+    confirm_deadline_overrun: bool = False

@@ -15,7 +15,7 @@
 перечне.
 
 ГРАНИЦЫ (названы в `plan.md` §4 и в отметке `T-M3-05`): разделение на части (`T-M3-06`), перенос
-(`T-M3-08`), отзыв (`T-M3-07`), отгул на часть смены (`T-M3-14`), подтверждение HR для отпуска
+(`transfer.py`), отзыв (`T-M3-07`), отгул на часть смены (`T-M3-14`), подтверждение HR для отпуска
 авансом (`FR-BAL-001/3`, `T-M3-35`), списание `usage` при согласовании (`T-M3-34`), обязательный
 номер ЭЛН при регистрации больничного (`FR-SICK-001`, `T-M3-10`), блокировка финального
 согласования без реквизитов документа (`FR-REQ-005`, `T-M3-09`/`T-M3-22`).
@@ -126,7 +126,13 @@ async def create_leave_request(
         raise LeaveRequestError("Вид отсутствия выведен из обращения: подача заявок закрыта")
 
     fields = _validated_fields(payload, leave_type)
-    end_date, quantity = await _period_and_quantity(session, payload, leave_type)
+    end_date, quantity = await period_and_quantity(
+        session,
+        leave_type,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        quantity=payload.quantity,
+    )
     overrun = await _check_balance(session, employee, leave_type, quantity, payload)
 
     request = LeaveRequest(
@@ -206,60 +212,66 @@ def _validated_fields(payload: LeaveRequestCreate, leave_type: LeaveType) -> dic
     }
 
 
-async def _period_and_quantity(
-    session: AsyncSession, payload: LeaveRequestCreate, leave_type: LeaveType
+async def period_and_quantity(
+    session: AsyncSession,
+    leave_type: LeaveType,
+    *,
+    start_date: datetime.date,
+    end_date: datetime.date | None,
+    quantity: Decimal | None,
 ) -> tuple[datetime.date, Decimal]:
-    """Дата окончания и количество (`plan.md` v1.45). Вид в ЧАСАХ: дата окончания обязательна, а
-    количество - это ЧАСЫ, ввод человека (`FR-DAYOFF-001`); форма «количество дней вместо даты
-    окончания» к нему не применяется. Вид в ДНЯХ: ровно одно из двух - дата окончания (количество
-    считает Система по календарю) ИЛИ количество дней N (дату окончания выводит Система: N-й
-    считаемый день); обе формы вместе или ни одной - отказ, два источника истины недопустимы."""
+    """Дата окончания и количество (`plan.md` v1.45); один расчёт на подачу и перенос
+    (`transfer.py`). Вид в ЧАСАХ: дата окончания обязательна, а количество - это ЧАСЫ, ввод человека
+    (`FR-DAYOFF-001`); форма «количество дней вместо даты окончания» к нему не применяется. Вид в
+    ДНЯХ: ровно одно из двух - дата окончания (количество считает Система по календарю) ИЛИ
+    количество дней N (дату окончания выводит Система: N-й считаемый день); обе формы вместе или ни
+    одной - отказ, два источника истины недопустимы."""
     if leave_type.unit == "hours":
-        if payload.end_date is None:
+        if end_date is None:
             raise LeaveRequestError(
                 "Для вида в часах укажите дату окончания периода и количество часов: количество "
                 "дней вместо даты окончания к нему не применяется, там количество - это часы"
             )
-        _require_period(payload.start_date, payload.end_date)
-        if payload.quantity is None or payload.quantity <= 0:
+        _require_period(start_date, end_date)
+        if quantity is None or quantity <= 0:
             raise LeaveRequestError("Для вида в часах нужно указать количество часов больше нуля")
         # ПОТОЛОК здравого смысла, а не бизнес-правило (`plan.md` §4 v1.46): часов не больше, чем
         # их в сутках за все календарные дни периода. Длина смены и допустимое число часов -
         # предмет `T-M3-14`.
-        calendar_days = (payload.end_date - payload.start_date).days + 1
-        if payload.quantity > 24 * calendar_days:
+        calendar_days = (end_date - start_date).days + 1
+        if quantity > 24 * calendar_days:
             raise LeaveRequestError(
-                f"Количество часов ({payload.quantity}) больше, чем часов в сутках за период "
+                f"Количество часов ({quantity}) больше, чем часов в сутках за период "
                 f"({24 * calendar_days}): проверьте ввод"
             )
-        return payload.end_date, payload.quantity
+        return end_date, quantity
     rule = leave_type.counted_non_working_days
-    if payload.quantity is not None:
+    if quantity is not None:
         # Сначала само количество: ноль и дробное называются своей причиной, а не «обе формы».
-        if payload.quantity <= 0:
+        if quantity <= 0:
             raise LeaveRequestError("Количество дней должно быть больше нуля")
-        if payload.quantity != payload.quantity.to_integral_value():
+        if quantity != quantity.to_integral_value():
             raise LeaveRequestError("Количество дней должно быть целым")
-    if payload.end_date is not None and payload.quantity is not None:
+    if end_date is not None and quantity is not None:
         raise LeaveRequestError(
             "Укажите либо дату окончания, либо количество дней, но не оба: два источника "
             "расходились бы"
         )
-    if payload.end_date is None and payload.quantity is None:
+    if end_date is None and quantity is None:
         raise LeaveRequestError("Укажите дату окончания или количество дней")
-    if payload.quantity is not None:
-        days = int(payload.quantity)
+    if quantity is not None:
+        days = int(quantity)
         try:
-            end_date = await find_end_date(session, payload.start_date, days, rule)
+            found = await find_end_date(session, start_date, days, rule)
         except DateOutOfRangeError as error:
             raise LeaveRequestError(str(error)) from error
-        return end_date, Decimal(days)
-    assert payload.end_date is not None
-    _require_period(payload.start_date, payload.end_date)
-    days = await count_leave_days(session, payload.start_date, payload.end_date, rule)
+        return found, Decimal(days)
+    assert end_date is not None
+    _require_period(start_date, end_date)
+    days = await count_leave_days(session, start_date, end_date, rule)
     if days <= 0:
         raise LeaveRequestError("В период не входит ни одного дня, который считается отсутствием")
-    return payload.end_date, Decimal(days)
+    return end_date, Decimal(days)
 
 
 def _require_period(start: datetime.date, end: datetime.date) -> None:

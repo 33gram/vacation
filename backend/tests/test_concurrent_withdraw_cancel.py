@@ -20,11 +20,16 @@
 - ОТМЕНА против отмены: `FOR UPDATE` исходной доказывает само ОЖИДАНИЕ - без него B ничего не
   ждёт (чтение без блокировки, `INSERT` новой строки), не видит незакоммиченную заявку A и
   создаёт вторую связанную.
+- ПЕРЕНОС против отмены одной исходной (`T-M3-08`), в обоих порядках: то же, что отмена против
+  отмены, - блокировка исходной и проверка открытой связанной у них общие.
 - ОТЗЫВ против согласования: B ждёт строку, которую держит `UPDATE` A, и БЕЗ `FOR UPDATE` тоже -
   её собственный `UPDATE` ждёт сам. Здесь `FOR UPDATE` доказывает ИСХОД: под блокировкой B
   читает статус после коммита A и отказывает, а без неё проверяет статус по чтению до ожидания и
   перезаписывает `approved` на `cancelled`. Согласование изображено `UPDATE` статуса, то есть
   только последним шагом `T-M3-22`: доказано поведение отзыва, а не `T-M3-22`.
+- ПЕРЕЧИТЫВАНИЕ (`PR #215 review`, St5а), без ожидания: B загрузила заявку ДО коммита A, и её
+  сессия держит объект со старым статусом. Доказан `populate_existing` в `lock_request`: без него
+  запрос под блокировкой вернул бы тот же устаревший объект, и отзыв прошёл бы.
 
 ГРАНИЦА ОЧИСТКИ (замечание S4): при жёстком завершении процесса между коммитом подготовки и
 `finally` строки с префиксом `WCR-` (табельные номера, `wcr-hr-` у логина) остаются в локальной
@@ -51,7 +56,10 @@ from app.models.employee import Employee
 from app.models.leave_request import LeaveRequest
 from app.models.leave_type import LeaveType
 from app.modules.requests.service import LeaveRequestError
+from app.modules.requests.transfer import create_transfer_request
 from app.modules.requests.withdrawal import create_cancellation_request, withdraw_leave_request
+from app.schemas.leave_request import LeaveTransferCreate
+from tests.business_day import seeded_business_today
 
 PARTICIPANTS = 3  # одновременно: A, B и наблюдатель; подготовка и очистка - до и после них
 LOCK_DEADLINE_SECONDS = 10.0
@@ -69,8 +77,15 @@ async def factory():
         await engine.dispose()
 
 
-async def _seed(factory, marker: str, status: str) -> tuple[int, int, int]:
-    """Руководитель, сотрудник с учётной записью, HR и одна заявка в статусе `status`."""
+async def _seed(
+    factory,
+    marker: str,
+    status: str,
+    *,
+    kind_code: str = "annual_paid",
+    start: datetime.date = datetime.date(2026, 7, 1),
+) -> tuple[int, int, int]:
+    """Руководитель, сотрудник с учётной записью, HR и одна заявка на 14 дней в статусе `status`."""
     async with factory() as session:
         manager = Employee(
             full_name="Конкурентный Руководитель",
@@ -96,13 +111,13 @@ async def _seed(factory, marker: str, status: str) -> tuple[int, int, int]:
         session.add_all([own, hr])
         await session.flush()
         kind_id = await session.scalar(
-            select(LeaveType.id).where(LeaveType.code == "annual_paid")
+            select(LeaveType.id).where(LeaveType.code == kind_code)
         )
         request = LeaveRequest(
             employee_id=employee.id,
             leave_type_id=kind_id,
-            start_date=datetime.date(2026, 7, 1),
-            end_date=datetime.date(2026, 7, 14),
+            start_date=start,
+            end_date=start + datetime.timedelta(days=13),
             quantity=Decimal(14),
             status=status,
             created_by_account_id=hr.id,
@@ -216,6 +231,61 @@ async def test_two_concurrent_cancellations_of_one_request_yield_exactly_one(fac
         await _cleanup(factory, marker)
 
 
+@pytest.mark.parametrize("first", ["transfer", "cancellation"])
+async def test_a_transfer_and_a_cancellation_of_one_request_yield_exactly_one(
+    factory, first
+) -> None:
+    # Вид `unpaid`: считаются все дни, производственный календарь не нужен; дата начала - от
+    # сегодняшнего бизнес-дня, потому что начавшийся отпуск не переносится.
+    marker = uuid.uuid4().hex[:12]
+    start = seeded_business_today() + datetime.timedelta(days=60)
+    payload = LeaveTransferCreate(start_date=start + datetime.timedelta(days=30), quantity=14)
+    task = None
+
+    async def act(session, kind: str, request_id: int, actor: Account) -> None:
+        if kind == "transfer":
+            await create_transfer_request(session, request_id, payload, actor=actor)
+        else:
+            await create_cancellation_request(session, request_id, actor=actor)
+
+    try:
+        original_id, own_id, hr_id = await _seed(
+            factory, marker, "approved", kind_code="unpaid", start=start
+        )
+        b_pid: asyncio.Future = asyncio.get_running_loop().create_future()
+        other = "cancellation" if first == "transfer" else "transfer"
+
+        async def second() -> None:
+            async with factory() as b:
+                b_pid.set_result(await _backend_pid(b))
+                await act(b, other, original_id, await b.get(Account, own_id))
+                await b.commit()
+
+        async with factory() as a:
+            a_pid = await _backend_pid(a)
+            await act(a, first, original_id, await a.get(Account, hr_id))
+            task = asyncio.create_task(second())
+            await _wait_until_blocked_by(factory, task, b_pid, a_pid)
+            await a.commit()
+
+        with pytest.raises(LeaveRequestError, match="уже есть связанная"):
+            await asyncio.wait_for(task, timeout=10)
+
+        async with factory() as check:
+            kinds = (
+                await check.scalars(
+                    select(LeaveRequest.related_kind).where(
+                        LeaveRequest.related_request_id == original_id
+                    )
+                )
+            ).all()
+        assert kinds == [first]
+    finally:
+        if task is not None:
+            await _finish(task)
+        await _cleanup(factory, marker)
+
+
 async def test_a_withdrawal_waits_for_a_concurrent_approval_and_refuses(factory) -> None:
     marker = uuid.uuid4().hex[:12]
     task = None
@@ -254,4 +324,29 @@ async def test_a_withdrawal_waits_for_a_concurrent_approval_and_refuses(factory)
     finally:
         if task is not None:
             await _finish(task)
+        await _cleanup(factory, marker)
+
+
+async def test_a_withdrawal_rereads_a_request_loaded_before_the_approval(factory) -> None:
+    marker = uuid.uuid4().hex[:12]
+    try:
+        request_id, own_id, _ = await _seed(factory, marker, "pending")
+
+        async with factory() as b:
+            actor = await b.get(Account, own_id)
+            loaded = await b.get(LeaveRequest, request_id)
+            assert loaded.status == "pending"
+
+            async with factory() as a:
+                row = await a.get(LeaveRequest, request_id)
+                row.status = "approved"
+                await a.commit()
+
+            assert loaded.status == "pending"  # объект сессии B устарел
+            with pytest.raises(LeaveRequestError, match="На согласовании"):
+                await withdraw_leave_request(b, request_id, actor=actor)
+
+        async with factory() as check:
+            assert (await check.get(LeaveRequest, request_id)).status == "approved"
+    finally:
         await _cleanup(factory, marker)

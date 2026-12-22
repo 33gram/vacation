@@ -61,7 +61,7 @@ class Accrual:
     counted_months: int  # месяцы после округления остатка (не более 12)
 
 
-def _add_months(date: datetime.date, months: int) -> datetime.date:
+def add_months(date: datetime.date, months: int) -> datetime.date:
     """`date` + `months` месяцев; если дня нет в целевом месяце — последний
     день месяца (31.01 + 1 мес = 28.02)."""
     index = date.year * MONTHS_IN_YEAR + (date.month - 1) + months
@@ -71,7 +71,7 @@ def _add_months(date: datetime.date, months: int) -> datetime.date:
 
 
 def _anniversary(hire_date: datetime.date, years: int) -> datetime.date:
-    return _add_months(hire_date, years * MONTHS_IN_YEAR)
+    return add_months(hire_date, years * MONTHS_IN_YEAR)
 
 
 def add_years(date: datetime.date, years: int) -> datetime.date:
@@ -120,7 +120,7 @@ def _boundary(hire_date: datetime.date, months: int) -> datetime.date:
     """Граница `months`-го месяца: `hire_date + months` месяцев, ВСЕГДА от
     даты приёма, а не цепочкой от предыдущей границы (приём 31.01: вторая
     граница 31.03, а не 28.02 + 1 месяц = 28.03)."""
-    return _add_months(hire_date, months)
+    return add_months(hire_date, months)
 
 
 def _months_reached(hire_date: datetime.date, reached: datetime.date) -> int:

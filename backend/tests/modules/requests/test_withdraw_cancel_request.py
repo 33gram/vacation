@@ -740,13 +740,30 @@ async def test_supersede_refuses_a_cancellation_that_is_not_approved(db_session)
     assert original.status == "approved"
 
 
-@pytest.mark.parametrize("related_kind", ["transfer", "extension"])
-async def test_supersede_refuses_a_request_without_a_link_and_the_kinds_without_a_rule(
+@pytest.mark.parametrize("related_kind", ["cancellation", "transfer"])
+async def test_supersede_replaces_the_original_for_the_kinds_with_a_rule(
     db_session, related_kind
 ) -> None:
-    # Замещает исходную пока только отмена. Перенос вернёт в перечень `T-M3-08` вместе со своим
-    # тестом замещения - тогда случай `[transfer]` ЭТОГО теста покраснеет, так и задумано;
-    # продление решает `T-M3-11`.
+    # Перенос вернулся в перечень с `T-M3-08`; полный путь через сервис переноса -
+    # `test_transfer_request.py`.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    related = await _approved(db_session, ctx, kind)
+    related.related_request_id = original.id
+    related.related_kind = related_kind
+    await db_session.flush()
+
+    await supersede_original_request(db_session, related)
+
+    await db_session.refresh(original)
+    assert (original.status, related.status) == ("superseded", "approved")
+
+
+async def test_supersede_refuses_a_request_without_a_link_and_the_kinds_without_a_rule(
+    db_session,
+) -> None:
+    # Замещают исходную отмена и перенос; продление решает `T-M3-11`.
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
     plain = await _approved(db_session, ctx, kind)
@@ -756,11 +773,11 @@ async def test_supersede_refuses_a_request_without_a_link_and_the_kinds_without_
     original = await _approved(db_session, ctx, kind)
     related = await _approved(db_session, ctx, kind)
     related.related_request_id = original.id
-    related.related_kind = related_kind
+    related.related_kind = "extension"
     await db_session.flush()
     with pytest.raises(SupersedeError) as excinfo:
         await supersede_original_request(db_session, related)
-    assert "T-M3-08" in str(excinfo.value) and "T-M3-11" in str(excinfo.value)
+    assert "T-M3-11" in str(excinfo.value) and "T-M3-08" not in str(excinfo.value)
     await db_session.refresh(original)
     assert original.status == "approved"
 

@@ -19,7 +19,7 @@ v1.47, `requirements.md` v1.53, раздел 13 п. 51 - решение зака
 (условие `T-M3-21`, ревью PR #214: по разнице ответов перебирались бы чужие id).
 
 Транзакция и `commit` - на вызывающем. Строки берутся `SELECT ... FOR UPDATE` (одна строка
-кода - `_lock_request`). Две одновременные отмены одной заявки этим сериализуются. Отзыв и
+кода - `lock_request`). Две одновременные отмены одной заявки этим сериализуются. Отзыв и
 согласование сериализуются ТОЛЬКО при условии, что согласование тоже блокирует строку заявки и
 проверяет статус под блокировкой; исполнитель условия - `T-M3-22` (каждое действие по шагу,
 `/approve` и `/reject`). Сам отзыв закрывает свою сторону: согласование, обновившее строку раньше
@@ -36,16 +36,18 @@ v1.47, `requirements.md` v1.53, раздел 13 п. 51 - решение зака
 `supersede_original_request`, и так же действует согласование `T-M3-22`, которое сначала обновляет
 связанную заявку и затем зовёт замещение. Встречный порядок «исходная -> связанная» вместе с ним
 даёт взаимную блокировку (построена ревью вручную), поэтому ни одна функция модуля его не берёт:
-отзыв и создание отмены блокируют ОДНУ строку (новая заявка на отмену в момент блокировки
-исходной ещё не существует).
+отзыв, создание отмены и создание переноса блокируют ОДНУ строку (новая связанная заявка в момент
+блокировки исходной ещё не существует).
 
 ЦИКЛЫ (условие `T-M3-01`, проверка PR #209): `related_request_id` и `related_kind` задаются ТОЛЬКО
-при создании связанной заявки (`create_cancellation_request`); ни одна функция модуля не
-присваивает их существующей строке. Цепочек сервис не обходит: `supersede_original_request`
-читает ровно одну связь (связанная -> исходная), поэтому предела обхода ему не нужно.
+при создании связанной заявки (`create_cancellation_request`, `transfer.create_transfer_request`);
+ни одна функция модуля не присваивает их существующей строке. Цепочек сервис не обходит:
+`supersede_original_request` читает ровно одну связь (связанная -> исходная), поэтому предела обхода
+ему не нужно.
 
 ГРАНИЦЫ: возврат дней в журнал (`usage_reversal`) - `T-M3-34`; эндпоинты `/cancel` и `/transfer` -
-`T-M3-21`; перенос - `T-M3-08`; вид связи `extension` - `T-M3-11`.
+`T-M3-21`; перенос - `transfer.py` (зовёт отсюда право, блокировку исходной, `require_absence` и
+`refuse_open_related`); вид связи `extension` - `T-M3-11`.
 """
 
 from __future__ import annotations
@@ -62,6 +64,7 @@ from app.models.leave_request import (
     CANCELLED,
     PENDING,
     RELATED_CANCELLATION,
+    RELATED_TRANSFER,
     SUPERSEDED,
     LeaveRequest,
 )
@@ -69,10 +72,10 @@ from app.modules.approvals.routing import create_approval_steps
 from app.modules.requests.service import CreatedLeaveRequest, LeaveRequestError
 
 HR_ADMIN_ROLE = "hr_admin"
-# Виды связи, при согласовании которых исходная заявка становится `superseded`. Только отмена:
-# у переноса пока нет писателя - `T-M3-08` вернёт его сюда вместе со своим тестом замещения;
-# продление (`extension`) - правило `T-M3-11`: будет ли исходная замещена, решает она.
-SUPERSEDING_KINDS = (RELATED_CANCELLATION,)
+# Виды связи, при согласовании которых исходная заявка становится `superseded`: отмена и перенос
+# (`transfer.py`). Продление (`extension`) - правило `T-M3-11`: будет ли исходная замещена, решает
+# она.
+SUPERSEDING_KINDS = (RELATED_CANCELLATION, RELATED_TRANSFER)
 
 
 class LeaveRequestPermissionError(Exception):
@@ -95,7 +98,7 @@ def can_withdraw_or_cancel(actor: Account, request: LeaveRequest) -> bool:
     return actor.employee_id is not None and actor.employee_id == request.employee_id
 
 
-async def _lock_request(session: AsyncSession, request_id: int) -> LeaveRequest:
+async def lock_request(session: AsyncSession, request_id: int) -> LeaveRequest:
     row = (
         await session.execute(
             select(LeaveRequest)
@@ -118,6 +121,22 @@ def require_absence(request: LeaveRequest) -> None:
         )
 
 
+async def refuse_open_related(session: AsyncSession, original: LeaveRequest) -> None:
+    """Отказ, если у исходной есть открытая связанная заявка ЛЮБОГО вида: два согласования одной
+    исходной дали бы двойное замещение и двойной возврат дней. Общая для отмены и переноса;
+    вызывающий уже держит `FOR UPDATE` исходной, иначе проверка гонялась бы сама с собой."""
+    open_related = await session.scalar(
+        select(LeaveRequest.id)
+        .where(LeaveRequest.related_request_id == original.id, LeaveRequest.status == PENDING)
+        .limit(1)
+    )
+    if open_related is not None:
+        raise LeaveRequestError(
+            "По этой заявке уже есть связанная заявка на согласовании (отмена или перенос): "
+            "дождитесь её решения или отзовите её"
+        )
+
+
 async def withdraw_leave_request(
     session: AsyncSession,
     request_id: int,
@@ -128,7 +147,7 @@ async def withdraw_leave_request(
     """Отзыв заявки «На согласовании». Шаги маршрута не трогаются (остаются `pending` и читаются
     соединением с заявкой). Отзыв заявки уволенного РАЗРЕШЁН: он ничего не подаёт, а запрет оставил
     бы её «На согласовании» навсегда с занятыми днями (`plan.md` §4 v1.47)."""
-    request = await _lock_request(session, request_id)
+    request = await lock_request(session, request_id)
     if not can_withdraw_or_cancel(actor, request):
         raise LeaveRequestPermissionError(
             "Отозвать заявку вправе сотрудник, чьё это отсутствие, и HR-администратор"
@@ -154,7 +173,7 @@ async def create_cancellation_request(
     (возврат - `T-M3-34`, при согласовании). Исходная не меняется. Уволенному отмена НЕ закрыта
     (решение заказчика, `requirements.md` §13 п. 52): она закрывает обязательство, а не создаёт
     отсутствие; блокировка подачи (`FR-EMP-004/1`) остаётся только в `create_leave_request`."""
-    original = await _lock_request(session, original_id)
+    original = await lock_request(session, original_id)
     if not can_withdraw_or_cancel(actor, original):
         raise LeaveRequestPermissionError(
             "Инициировать отмену вправе сотрудник, чьё это отсутствие, и HR-администратор"
@@ -162,16 +181,7 @@ async def create_cancellation_request(
     if original.status != APPROVED:
         raise LeaveRequestError("Отменить через заявку на отмену можно только согласованную заявку")
     require_absence(original)
-    open_related = await session.scalar(
-        select(LeaveRequest.id)
-        .where(LeaveRequest.related_request_id == original.id, LeaveRequest.status == PENDING)
-        .limit(1)
-    )
-    if open_related is not None:
-        raise LeaveRequestError(
-            "По этой заявке уже есть связанная заявка на согласовании (отмена или перенос): "
-            "дождитесь её решения или отзовите её"
-        )
+    await refuse_open_related(session, original)
     cancellation = LeaveRequest(
         employee_id=original.employee_id,
         leave_type_id=original.leave_type_id,
@@ -205,7 +215,7 @@ async def supersede_original_request(
     if related.id is None:
         raise SupersedeError("Связанная заявка не записана: замещать нечего")
     try:
-        current = await _lock_request(session, related.id)
+        current = await lock_request(session, related.id)
     except LeaveRequestError as error:
         raise SupersedeError(f"Связанной заявки {related.id} нет") from error
     if current.related_request_id is None or current.related_kind is None:
@@ -213,11 +223,11 @@ async def supersede_original_request(
     if current.related_kind not in SUPERSEDING_KINDS:
         raise SupersedeError(
             f"Вид связи «{current.related_kind}» исходную заявку пока не замещает: правило "
-            "переноса - T-M3-08, продления - T-M3-11"
+            "продления - T-M3-11"
         )
     if current.status != APPROVED:
         raise SupersedeError("Исходная заменяется только после согласования связанной заявки")
-    original = await _lock_request(session, current.related_request_id)
+    original = await lock_request(session, current.related_request_id)
     if original.status != APPROVED:
         raise SupersedeError(
             f"Исходная заявка {original.id} не согласована (статус «{original.status}»): "

@@ -218,6 +218,21 @@ async def test_only_the_employee_and_hr_may_transfer(db_session) -> None:
     assert await _snapshot(db_session) == before
 
 
+async def test_a_stranger_learns_nothing_about_the_status_of_the_request(db_session) -> None:
+    # Право проверяется ДО статуса: иначе по тексту отказа посторонний узнавал бы статус заявки.
+    ctx = await make_ctx(db_session)
+    original = await _leave(db_session, ctx, status="pending")
+    stranger = await make_ctx(db_session)
+
+    with pytest.raises(LeaveRequestPermissionError):
+        await create_transfer_request(
+            db_session,
+            original.id,
+            LeaveTransferCreate(start_date=D(2027, 5, 1), quantity=14),
+            actor=await _acc(db_session, stranger.own_account_id),
+        )
+
+
 async def test_a_missing_request_is_a_refusal(db_session) -> None:
     ctx = await make_ctx(db_session)
     with pytest.raises(LeaveRequestError, match="не найдена"):
@@ -258,7 +273,7 @@ async def test_the_leave_of_a_terminated_employee_is_not_transferred(db_session)
 async def test_a_kind_that_is_not_a_leave_is_not_transferred(db_session, code) -> None:
     ctx = await make_ctx(db_session)
     original = await _leave(db_session, ctx, code)
-    await _refused(db_session, ctx, original, D(2027, 5, 1), quantity=14, match="только отпуска")
+    await _refused(db_session, ctx, original, D(2027, 5, 1), quantity=14, match="не переносится")
 
 
 @pytest.mark.parametrize("code", ["annual_paid", "additional_paid", "unpaid", "study"])
@@ -341,6 +356,35 @@ async def test_the_same_period_is_not_a_transfer(db_session) -> None:
     await _refused(db_session, ctx, original, START, quantity=14, match="совпадает")
 
 
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(D(2027, 3, 3), END), (START, D(2027, 3, 12))],
+    ids=["same_end", "same_start"],
+)
+async def test_one_changed_date_is_enough_for_a_transfer(db_session, start, end) -> None:
+    ctx = await make_ctx(db_session)
+    original = await _leave(db_session, ctx)
+
+    transfer = (await _transfer(db_session, ctx, original, start, end)).request
+
+    assert (transfer.start_date, transfer.end_date) == (start, end)
+    assert transfer.quantity == Decimal(12)
+
+
+async def test_the_refusal_names_both_numbers_of_days_in_one_form(db_session) -> None:
+    # Исходное количество приходит из базы как `14.00`, новое - из расчёта как `15`.
+    ctx = await make_ctx(db_session)
+    original = await _leave(db_session, ctx)
+
+    with pytest.raises(LeaveRequestError) as excinfo:
+        await _transfer(db_session, ctx, original, D(2027, 5, 1), quantity=15)
+
+    assert str(excinfo.value) == (
+        "Дней в переносе (15) больше, чем в исходной заявке (14): "
+        "дополнительные дни подаются отдельной заявкой"
+    )
+
+
 async def test_the_days_are_not_more_than_in_the_original(db_session) -> None:
     ctx = await make_ctx(db_session)
     original = await _leave(db_session, ctx)
@@ -353,7 +397,8 @@ async def test_the_days_are_not_more_than_in_the_original(db_session) -> None:
 
 
 async def test_the_days_are_counted_by_the_rule_of_the_kind(db_session) -> None:
-    # Основной отпуск не считает праздники: период на 15 календарных дней с 1 мая - 14 дней.
+    # Основной отпуск не считает праздники: период 25.04-09.05 - 15 календарных
+    # дней, из них 1 мая праздник: 14 дней.
     ctx = await make_ctx(db_session)
     await load_calendar(db_session)
     original = await _leave(db_session, ctx, "annual_paid")
@@ -479,7 +524,17 @@ async def test_a_leave_before_the_hire_date_has_no_working_year_and_is_refused(d
     employee = await db_session.get_one(Employee, ctx.employee_id)
     employee.hire_date = D(2027, 4, 1)  # дату приёма поправили после согласования
     original = await _leave(db_session, ctx, "annual_paid")
-    await _refused(db_session, ctx, original, D(2027, 6, 1), quantity=7, match="Рабочий год")
+    # отказ из-за данных, а не из-за срока: подтверждение его не снимает (`plan.md` §4 v1.52)
+    for confirmed in (False, True):
+        await _refused(
+            db_session,
+            ctx,
+            original,
+            D(2027, 6, 1),
+            quantity=7,
+            confirm_deadline_overrun=confirmed,
+            match="Рабочий год .* не определён.*дату приёма в карточке сотрудника .*к HR",
+        )
 
 
 async def test_a_deadline_beyond_the_last_date_is_no_overflow(db_session) -> None:

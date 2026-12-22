@@ -27,6 +27,9 @@
   читает статус после коммита A и отказывает, а без неё проверяет статус по чтению до ожидания и
   перезаписывает `approved` на `cancelled`. Согласование изображено `UPDATE` статуса, то есть
   только последним шагом `T-M3-22`: доказано поведение отзыва, а не `T-M3-22`.
+- ПЕРЕЧИТЫВАНИЕ (`PR #215 review`, St5а), без ожидания: B загрузила заявку ДО коммита A, и её
+  сессия держит объект со старым статусом. Доказан `populate_existing` в `lock_request`: без него
+  запрос под блокировкой вернул бы тот же устаревший объект, и отзыв прошёл бы.
 
 ГРАНИЦА ОЧИСТКИ (замечание S4): при жёстком завершении процесса между коммитом подготовки и
 `finally` строки с префиксом `WCR-` (табельные номера, `wcr-hr-` у логина) остаются в локальной
@@ -321,4 +324,29 @@ async def test_a_withdrawal_waits_for_a_concurrent_approval_and_refuses(factory)
     finally:
         if task is not None:
             await _finish(task)
+        await _cleanup(factory, marker)
+
+
+async def test_a_withdrawal_rereads_a_request_loaded_before_the_approval(factory) -> None:
+    marker = uuid.uuid4().hex[:12]
+    try:
+        request_id, own_id, _ = await _seed(factory, marker, "pending")
+
+        async with factory() as b:
+            actor = await b.get(Account, own_id)
+            loaded = await b.get(LeaveRequest, request_id)
+            assert loaded.status == "pending"
+
+            async with factory() as a:
+                row = await a.get(LeaveRequest, request_id)
+                row.status = "approved"
+                await a.commit()
+
+            assert loaded.status == "pending"  # объект сессии B устарел
+            with pytest.raises(LeaveRequestError, match="На согласовании"):
+                await withdraw_leave_request(b, request_id, actor=actor)
+
+        async with factory() as check:
+            assert (await check.get(LeaveRequest, request_id)).status == "approved"
+    finally:
         await _cleanup(factory, marker)

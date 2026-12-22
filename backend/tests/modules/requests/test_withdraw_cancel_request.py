@@ -291,6 +291,28 @@ async def test_only_a_pending_request_is_withdrawn(db_session, status) -> None:
     assert await _snapshot(db_session) == before
 
 
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [(withdraw_leave_request, "approved"), (create_cancellation_request, "pending")],
+    ids=["withdraw", "cancel"],
+)
+async def test_a_stranger_learns_nothing_about_the_status_of_the_request(
+    db_session, action, status
+) -> None:
+    # Право проверяется ДО статуса: статус здесь для действия негодный, а отказ - по праву.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    request = await _pending(db_session, ctx, kind)
+    request.status = status
+    await db_session.flush()
+    stranger = await make_ctx(db_session)
+
+    with pytest.raises(LeaveRequestPermissionError):
+        await action(
+            db_session, request.id, actor=await _acc(db_session, stranger.own_account_id)
+        )
+
+
 async def test_a_withdrawn_request_is_not_withdrawn_twice(db_session) -> None:
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)

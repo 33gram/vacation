@@ -1,5 +1,5 @@
 """Сервис переноса согласованного отпуска (T-M3-08, `FR-REQ-004`, `BR-6`; правила - `plan.md` §4
-v1.51, `requirements.md` v1.56, раздел 13 п. 54-57 - решения заказчика от 22.12.2026).
+v1.52, `requirements.md` v1.56, раздел 13 п. 54-57 - решения заказчика от 22.12.2026).
 
 `create_transfer_request` создаёт НОВУЮ связанную заявку (`related_kind = 'transfer'`) по маршруту
 заново; исходная НЕ меняется и становится `superseded` при согласовании переноса
@@ -29,6 +29,7 @@ v1.51, `requirements.md` v1.56, раздел 13 п. 54-57 - решения за�
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -106,7 +107,7 @@ async def create_transfer_request(
     # `is_active` не проверяется намеренно: право на отпуск уже согласовано.
     if leave_type.code not in TRANSFERABLE_CODES:
         raise LeaveRequestError(
-            "Переносятся только отпуска: для этого вида отмените заявку и подайте новую"
+            "Этот вид отсутствия не переносится: даты меняют отменой заявки и подачей новой"
         )
     today = await business_today(session)
     if original.start_date <= today:
@@ -126,8 +127,8 @@ async def create_transfer_request(
         raise LeaveRequestError("Новый период совпадает с исходным: переносить нечего")
     if quantity > original.quantity:
         raise LeaveRequestError(
-            f"Дней в переносе ({quantity}) больше, чем в исходной заявке ({original.quantity}): "
-            "дополнительные дни подаются отдельной заявкой"
+            f"Дней в переносе ({_days(quantity)}) больше, чем в исходной заявке "
+            f"({_days(original.quantity)}): дополнительные дни подаются отдельной заявкой"
         )
     last_day = await usage_deadline(session, original)
     if last_day is not None and end_date > last_day and not payload.confirm_deadline_overrun:
@@ -153,6 +154,11 @@ async def create_transfer_request(
     return CreatedLeaveRequest(request=transfer, steps=steps)
 
 
+def _days(quantity: Decimal) -> str:
+    """Число дней для текста: из базы приходит `14.00`, из расчёта - `15`; вид один, без нулей."""
+    return f"{quantity.normalize():f}"
+
+
 async def usage_deadline(session: AsyncSession, request: LeaveRequest) -> datetime.date | None:
     """Последний день, в который отпуск ещё можно использовать (`BR-6`): конец рабочего года
     (исключительно) + `leave_usage_deadline_months` месяцев - 1 день. `None` - у вида срока нет.
@@ -170,7 +176,8 @@ async def usage_deadline(session: AsyncSession, request: LeaveRequest) -> dateti
         _, year_end = await get_working_year(session, request.employee_id, first_start)
     except BalanceEntryError as error:
         raise LeaveRequestError(
-            f"Рабочий год отпуска не определён, срок использования не проверить: {error}"
+            f"Рабочий год отпуска не определён, срок использования не проверить: {error} "
+            "Проверьте дату приёма в карточке сотрудника (обратитесь к HR)"
         ) from error
     months = await get_int(session, LEAVE_USAGE_DEADLINE_MONTHS)
     try:

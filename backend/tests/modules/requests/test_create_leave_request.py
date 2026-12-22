@@ -299,6 +299,18 @@ async def test_an_hours_kind_without_a_positive_quantity_is_refused(
         await _submit(db_session, ctx, kind, days=1, quantity=quantity)
 
 
+async def test_an_hours_kind_refuses_an_end_date_before_the_start(db_session) -> None:
+    # Текст называет настоящую причину: без проверки порядка дат ту же заявку отверг бы потолок
+    # часов («больше, чем часов в сутках за период»), а не база.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session, unit="hours", counted="none", tracked=False)
+
+    with pytest.raises(LeaveRequestError, match="Дата окончания раньше даты начала"):
+        await _submit(db_session, ctx, kind, days=0, quantity=Decimal(4))
+
+    assert await _count(db_session, LeaveRequest) == 0
+
+
 async def test_a_days_kind_refuses_both_forms_together_and_neither(db_session) -> None:
     # Два источника истины недопустимы (`plan.md` v1.45): дата окончания И количество - отказ;
     # ни той, ни другого - тоже.

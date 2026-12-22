@@ -440,6 +440,27 @@ async def test_only_an_approved_request_is_cancelled_through_a_request(db_sessio
     assert await _snapshot(db_session) == before
 
 
+async def test_an_approved_cancellation_is_not_an_absence_and_cannot_be_cancelled(
+    db_session,
+) -> None:
+    # Согласованная заявка на отмену имеет статус `approved`, но отсутствием не является
+    # (`FR-REQ-003`, `requirements.md` v1.56): отмена отмены - отказ без следа.
+    ctx = await make_ctx(db_session)
+    kind = await make_kind(db_session)
+    original = await _approved(db_session, ctx, kind)
+    hr = await _acc(db_session, ctx.hr_account_id)
+    cancellation = (await create_cancellation_request(db_session, original.id, actor=hr)).request
+    cancellation.status = "approved"
+    await db_session.flush()
+    await supersede_original_request(db_session, cancellation)
+    before = await _snapshot(db_session)
+
+    with pytest.raises(LeaveRequestError, match="не отсутствие"):
+        await create_cancellation_request(db_session, cancellation.id, actor=hr)
+
+    assert await _snapshot(db_session) == before
+
+
 async def test_a_second_cancellation_while_the_first_is_pending_is_refused(db_session) -> None:
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)

@@ -109,6 +109,15 @@ async def _lock_request(session: AsyncSession, request_id: int) -> LeaveRequest:
     return row
 
 
+def require_absence(request: LeaveRequest) -> None:
+    """Заявка на ОТМЕНУ отсутствием не является, даже согласованная (статус тот же `approved`,
+    `plan.md` §4 v1.51): отменять и переносить нечего. Согласованный перенос - отсутствие."""
+    if request.related_kind == RELATED_CANCELLATION:
+        raise LeaveRequestError(
+            "Заявка на отмену - не отсутствие: её нельзя ни отменить, ни перенести"
+        )
+
+
 async def withdraw_leave_request(
     session: AsyncSession,
     request_id: int,
@@ -152,6 +161,7 @@ async def create_cancellation_request(
         )
     if original.status != APPROVED:
         raise LeaveRequestError("Отменить через заявку на отмену можно только согласованную заявку")
+    require_absence(original)
     open_related = await session.scalar(
         select(LeaveRequest.id)
         .where(LeaveRequest.related_request_id == original.id, LeaveRequest.status == PENDING)

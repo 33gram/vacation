@@ -58,6 +58,7 @@ from app.models.approval_step import ApprovalStep
 from app.models.employee import Employee
 from app.models.leave_request import LeaveRequest
 from app.models.leave_type import LeaveType
+from app.modules.business_rules import business_day
 from app.modules.requests.service import LeaveRequestError
 from app.modules.requests.transfer import create_transfer_request
 from app.modules.requests.withdrawal import (
@@ -71,6 +72,14 @@ from tests.business_day import seeded_business_today
 PARTICIPANTS = 3  # одновременно: A, B и наблюдатель; подготовка и очистка - до и после них
 LOCK_DEADLINE_SECONDS = 10.0
 POLL_SECONDS = 0.02
+
+
+@pytest.fixture(autouse=True)
+def _before_the_leave(monkeypatch) -> None:
+    """«Сегодня» - до начала отпуска: отмену начавшегося создаёт только HR (`requirements.md` §13
+    п. 60; его тесты - `modules/requests/test_submission_rules.py`)."""
+    today = datetime.datetime(2026, 6, 20, 9, 0, tzinfo=datetime.UTC)
+    monkeypatch.setattr(business_day, "utcnow", lambda: today)
 
 
 @pytest.fixture

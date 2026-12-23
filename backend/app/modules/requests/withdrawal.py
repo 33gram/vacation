@@ -71,6 +71,7 @@ from app.models.leave_request import (
     LeaveRequest,
 )
 from app.modules.approvals.routing import create_approval_steps
+from app.modules.business_rules.business_day import business_today
 from app.modules.requests.service import (
     HR_ADMIN_ROLE,
     CreatedLeaveRequest,
@@ -175,7 +176,10 @@ async def create_cancellation_request(
     называет, ЧТО отменяется); остальные поля пусты. Проверки остатка нет: отмена дни возвращает
     (возврат - `T-M3-34`, при согласовании). Исходная не меняется. Уволенному отмена НЕ закрыта
     (решение заказчика, `requirements.md` §13 п. 52): она закрывает обязательство, а не создаёт
-    отсутствие; блокировка подачи (`FR-EMP-004/1`) остаётся только в `create_leave_request`."""
+    отсутствие; блокировка подачи (`FR-EMP-004/1`) остаётся только в `create_leave_request`.
+
+    Отмену НАЧАВШЕГОСЯ отсутствия (дата начала не позже бизнес-дня) создаёт только HR (п. 60). Это
+    отказ состояния, а не права: заявку человек видит, и текст говорит, к кому идти."""
     original = await lock_request(session, original_id)
     if not can_withdraw_or_cancel(actor, original):
         raise LeaveRequestPermissionError(
@@ -186,6 +190,10 @@ async def create_cancellation_request(
             "Отменить через заявку на отмену можно только согласованную заявку"
         )
     require_absence(original)
+    if actor.role != HR_ADMIN_ROLE and original.start_date <= await business_today(session):
+        raise LeaveRequestStateError(
+            "Отсутствие уже началось: его отмену оформляет HR-администратор"
+        )
     await refuse_open_related(session, original)
     cancellation = LeaveRequest(
         employee_id=original.employee_id,

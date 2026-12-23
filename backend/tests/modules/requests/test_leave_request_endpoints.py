@@ -591,6 +591,18 @@ async def test_the_state_of_the_leave_is_409(db_session, api_client, world) -> N
     assert "уволен" in await transfer(await _leave(db_session, world))
 
 
+async def test_cancelling_a_started_absence_is_409_for_the_employee_and_passes_for_hr(
+    db_session, api_client, world
+) -> None:
+    url = f"{URL}/{await _leave(db_session, world, start_date=TODAY)}/cancel"
+
+    own = api_client.post(url, headers=world.headers("employee"))
+    assert await _refused(db_session, own, 409) == (
+        "Отсутствие уже началось: его отмену оформляет HR-администратор"
+    )
+    assert (await api_client.post(url, headers=world.headers("hr"))).status_code == 200
+
+
 # --- предупреждения: 409 с числами, повтор с подтверждением ---------------------------------------
 
 

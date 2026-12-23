@@ -323,7 +323,7 @@ async def test_cancelling_withdraws_a_pending_and_links_to_an_approved_request(d
     ctx = await make_ctx(db_session)
     own = await _own(db_session, ctx)
     pending = (await _submit(db_session, ctx, own)).request
-    approved = (await _submit(db_session, ctx, own)).request
+    approved = (await _submit(db_session, ctx, own, start=TODAY + DAY)).request
     approved.status = "approved"
     await db_session.flush()
 
@@ -359,3 +359,80 @@ async def test_cancelling_a_closed_request_is_a_state_refusal_after_the_right(
         await cancel_leave_request(
             db_session, request.id, actor=await _manager(db_session, ctx)
         )
+
+
+# --- отмена начавшегося отсутствия (`requirements.md` §13 п. 60) ----------------------------------
+
+
+async def _approved_on(session, ctx: Ctx, start: datetime.date) -> LeaveRequest:
+    request = (await _submit(session, ctx, await _hr(session, ctx), start=start)).request
+    request.status = "approved"
+    await session.flush()
+    return request
+
+
+@pytest.mark.parametrize(
+    ("shift", "who", "allowed"),
+    [
+        (-1, "own", False),
+        (0, "own", False),
+        (1, "own", True),
+        (-1, "hr", True),
+        (0, "hr", True),
+        (1, "hr", True),
+    ],
+)
+async def test_only_hr_cancels_an_absence_that_has_started(
+    db_session, shift, who, allowed
+) -> None:
+    ctx = await make_ctx(db_session)
+    actor = await (_own if who == "own" else _hr)(db_session, ctx)
+    request = await _approved_on(db_session, ctx, TODAY + shift * DAY)
+    before = await _rows(db_session)
+
+    if allowed:
+        linked = await cancel_leave_request(db_session, request.id, actor=actor)
+        assert (linked.related_kind, linked.related_request_id) == ("cancellation", request.id)
+        return
+    with pytest.raises(LeaveRequestStateError, match="отмену оформляет HR-администратор"):
+        await cancel_leave_request(db_session, request.id, actor=actor)
+    assert await _rows(db_session) == before
+    assert request.status == "approved"
+
+
+async def test_the_start_of_an_absence_is_compared_with_the_business_day(
+    db_session, monkeypatch
+) -> None:
+    # 22:30 UTC 23.12 в Москве - уже 24.12: отсутствие с 24-го началось, хотя по UTC оно завтра
+    ctx = await make_ctx(db_session)
+    own = await _own(db_session, ctx)
+    request = await _approved_on(db_session, ctx, TODAY + DAY)
+    late = datetime.datetime(2026, 12, 23, 22, 30, tzinfo=datetime.UTC)
+    monkeypatch.setattr(business_day, "utcnow", lambda: late)
+
+    with pytest.raises(LeaveRequestStateError, match="уже началось"):
+        await cancel_leave_request(db_session, request.id, actor=own)
+
+
+async def test_a_pending_request_with_a_past_date_is_still_withdrawn_by_the_employee(
+    db_session,
+) -> None:
+    ctx = await make_ctx(db_session)
+    hr = await _hr(db_session, ctx)
+    request = (await _submit(db_session, ctx, hr, start=TODAY - 30 * DAY)).request
+
+    withdrawn = await cancel_leave_request(
+        db_session, request.id, actor=await _own(db_session, ctx)
+    )
+
+    assert (withdrawn.id, withdrawn.status) == (request.id, "cancelled")
+
+
+async def test_hr_cancels_the_started_absence_of_a_terminated_employee(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    request = await _approved_on(db_session, ctx, TODAY - 5 * DAY)
+    await terminate(db_session, ctx.employee_id)
+
+    linked = await cancel_leave_request(db_session, request.id, actor=await _hr(db_session, ctx))
+
+    assert (linked.related_kind, linked.status) == ("cancellation", "pending")

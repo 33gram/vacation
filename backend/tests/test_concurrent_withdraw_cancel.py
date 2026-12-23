@@ -30,6 +30,9 @@
 - ПЕРЕЧИТЫВАНИЕ (`PR #215 review`, St5а), без ожидания: B загрузила заявку ДО коммита A, и её
   сессия держит объект со старым статусом. Доказан `populate_existing` в `lock_request`: без него
   запрос под блокировкой вернул бы тот же устаревший объект, и отзыв прошёл бы.
+- РАЗВИЛКА `/cancel` против согласования (`T-M3-21`): B ждёт и без блокировки в развилке (её берёт
+  отзыв), поэтому доказан ИСХОД: статус прочитан после коммита A, и создана заявка на отмену.
+  Развилка по чтению до блокировки ушла бы в отзыв и получила бы отказ.
 
 ГРАНИЦА ОЧИСТКИ (замечание S4): при жёстком завершении процесса между коммитом подготовки и
 `finally` строки с префиксом `WCR-` (табельные номера, `wcr-hr-` у логина) остаются в локальной
@@ -55,15 +58,28 @@ from app.models.approval_step import ApprovalStep
 from app.models.employee import Employee
 from app.models.leave_request import LeaveRequest
 from app.models.leave_type import LeaveType
+from app.modules.business_rules import business_day
 from app.modules.requests.service import LeaveRequestError
 from app.modules.requests.transfer import create_transfer_request
-from app.modules.requests.withdrawal import create_cancellation_request, withdraw_leave_request
+from app.modules.requests.withdrawal import (
+    cancel_leave_request,
+    create_cancellation_request,
+    withdraw_leave_request,
+)
 from app.schemas.leave_request import LeaveTransferCreate
 from tests.business_day import seeded_business_today
 
 PARTICIPANTS = 3  # одновременно: A, B и наблюдатель; подготовка и очистка - до и после них
 LOCK_DEADLINE_SECONDS = 10.0
 POLL_SECONDS = 0.02
+
+
+@pytest.fixture(autouse=True)
+def _before_the_leave(monkeypatch) -> None:
+    """«Сегодня» - до начала отпуска: отмену начавшегося создаёт только HR (`requirements.md` §13
+    п. 60; его тесты - `modules/requests/test_submission_rules.py`)."""
+    today = datetime.datetime(2026, 6, 20, 9, 0, tzinfo=datetime.UTC)
+    monkeypatch.setattr(business_day, "utcnow", lambda: today)
 
 
 @pytest.fixture
@@ -349,4 +365,43 @@ async def test_a_withdrawal_rereads_a_request_loaded_before_the_approval(factory
         async with factory() as check:
             assert (await check.get(LeaveRequest, request_id)).status == "approved"
     finally:
+        await _cleanup(factory, marker)
+
+
+async def test_cancelling_a_request_approved_meanwhile_creates_a_cancellation(factory) -> None:
+    marker = uuid.uuid4().hex[:12]
+    task = None
+    try:
+        request_id, own_id, _ = await _seed(factory, marker, "pending")
+        b_pid: asyncio.Future = asyncio.get_running_loop().create_future()
+
+        async def cancel() -> LeaveRequest:
+            async with factory() as b:
+                b_pid.set_result(await _backend_pid(b))
+                actor = await b.get(Account, own_id)
+                changed = await cancel_leave_request(b, request_id, actor=actor)
+                await b.commit()
+                return changed
+
+        async with factory() as a:
+            a_pid = await _backend_pid(a)
+            row = await a.get(LeaveRequest, request_id)
+            row.status = "approved"
+            await a.flush()
+            task = asyncio.create_task(cancel())
+            await _wait_until_blocked_by(factory, task, b_pid, a_pid)
+            await a.commit()
+
+        linked = await asyncio.wait_for(task, timeout=10)
+
+        assert (linked.related_request_id, linked.related_kind, linked.status) == (
+            request_id,
+            "cancellation",
+            "pending",
+        )
+        async with factory() as check:
+            assert (await check.get(LeaveRequest, request_id)).status == "approved"
+    finally:
+        if task is not None:
+            await _finish(task)
         await _cleanup(factory, marker)

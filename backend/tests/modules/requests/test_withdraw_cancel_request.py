@@ -21,6 +21,7 @@ from app.models.approval_step import STEP_APPROVED, ApprovalStep
 from app.models.leave_balance_entry import LeaveBalanceEntry
 from app.models.leave_request import LeaveRequest
 from app.modules.approvals.routing import ApprovalRouteNotFoundError
+from app.modules.business_rules import business_day
 from app.modules.employees.employee_service import deactivate_employee
 from app.modules.requests.reservation import reserved_quantity
 from app.modules.requests.service import LeaveRequestError, create_leave_request
@@ -34,6 +35,7 @@ from app.modules.requests.withdrawal import (
 )
 from app.schemas.employee import EmployeeDeactivate
 from app.schemas.leave_request import LeaveRequestCreate
+from tests.business_day import seeded_business_today
 from tests.modules.auth.factories import make_account
 from tests.modules.requests.helpers import (
     Ctx,
@@ -46,6 +48,14 @@ from tests.modules.requests.helpers import (
 
 START = datetime.date(2026, 7, 1)
 NOW = datetime.datetime(2026, 12, 16, 9, 0, tzinfo=datetime.UTC)
+
+
+@pytest.fixture(autouse=True)
+def _before_the_leave(monkeypatch) -> None:
+    """«Сегодня» - до начала отпуска: отмену начавшегося создаёт только HR (`requirements.md` §13
+    п. 60; его тесты - `test_submission_rules.py`)."""
+    today = datetime.datetime(2026, 6, 20, 9, 0, tzinfo=datetime.UTC)
+    monkeypatch.setattr(business_day, "utcnow", lambda: today)
 
 
 async def _acc(session, account_id: int) -> Account:
@@ -65,7 +75,7 @@ async def _pending(session, ctx: Ctx, kind, *, days: int = 14) -> LeaveRequest:
             end_date=START + datetime.timedelta(days=days - 1),
             confirm_balance_overrun=True,
         ),
-        actor_account_id=ctx.hr_account_id,
+        actor=await session.get_one(Account, ctx.hr_account_id),
         now=NOW,
     )
     return created.request
@@ -171,16 +181,18 @@ async def test_the_author_who_is_not_the_employee_and_not_hr_has_no_right(db_ses
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
     manager = await _manager_account(db_session, ctx)
+    # руководитель задним числом не подаёт (`requirements.md` §13 п. 58) - дата вперёд
+    start = seeded_business_today() + datetime.timedelta(days=30)
     created = await create_leave_request(
         db_session,
         LeaveRequestCreate(
             employee_id=ctx.employee_id,
             leave_type_id=kind.id,
-            start_date=START,
-            end_date=START + datetime.timedelta(days=6),
+            start_date=start,
+            end_date=start + datetime.timedelta(days=6),
             confirm_balance_overrun=True,
         ),
-        actor_account_id=manager.id,
+        actor=manager,
     )
     assert created.request.created_by_account_id == manager.id
 
@@ -877,7 +889,7 @@ async def test_a_pending_cancellation_is_not_in_the_reserve_and_does_not_make_it
             start_date=datetime.date(2026, 9, 1),
             end_date=datetime.date(2026, 9, 3),
         ),
-        actor_account_id=ctx.hr_account_id,
+        actor=await db_session.get_one(Account, ctx.hr_account_id),
     )
     assert created.request.balance_overrun_confirmed is False
 

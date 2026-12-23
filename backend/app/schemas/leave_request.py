@@ -1,5 +1,5 @@
-"""Входные схемы подачи заявки (T-M3-05, `FR-REQ-001`) и переноса (T-M3-08, `FR-REQ-004`);
-эндпоинты и ответы - `T-M3-21`.
+"""Схемы заявок: вход подачи (T-M3-05, `FR-REQ-001`) и переноса (T-M3-08, `FR-REQ-004`), ответ и
+тела предупреждений (T-M3-21, `plan.md` §4 v1.53).
 
 `extra="forbid"`: поле, которого схема не знает, - отказ, а не молчаливое игнорирование. Связанные
 заявки (`related_*`) здесь НЕ принимаются: перенос, продление и отмена - отдельные операции
@@ -16,16 +16,24 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.leave_request import LEAVE_REQUEST_BASES
+from app.models.leave_request import (
+    LEAVE_REQUEST_BASES,
+    LEAVE_REQUEST_RELATED_KINDS,
+    LEAVE_REQUEST_STATUSES,
+)
+from app.schemas.leave_type import Unit
+from app.schemas.types import DbId
 
 Basis = Literal[*LEAVE_REQUEST_BASES]
+Status = Literal[*LEAVE_REQUEST_STATUSES]
+RelatedKind = Literal[*LEAVE_REQUEST_RELATED_KINDS]
 
 
 class LeaveRequestCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    employee_id: int
-    leave_type_id: int
+    employee_id: DbId
+    leave_type_id: DbId
     start_date: datetime.date
     # Дата окончания ИЛИ количество дней - ровно одно из двух у вида в днях (`FR-REQ-001`); у вида
     # в часах дата окончания обязательна, а количество - это ЧАСЫ (`FR-DAYOFF-001`).
@@ -56,3 +64,74 @@ class LeaveTransferCreate(BaseModel):
     # Явное подтверждение выхода за срок использования отпуска (`BR-6`). В базе не хранится:
     # выход за срок вычисляется из дат (`requests/transfer.usage_deadline`).
     confirm_deadline_overrun: bool = False
+
+
+class LeaveRequestOut(BaseModel):
+    """Заявка в ответе; собирает её только `requests/reading.read_requests`. Шагов согласования нет:
+    их форму решает `T-M3-20`."""
+
+    id: int
+    employee_id: int
+    employee_name: str
+    leave_type_code: str
+    leave_type_name: str
+    unit: Unit
+    start_date: datetime.date
+    end_date: datetime.date
+    quantity: Decimal
+    status: Status
+    basis: Basis | None
+    worked_date: datetime.date | None
+    trip_destination: str | None
+    trip_purpose: str | None
+    has_document: bool = Field(description="Номер подтверждающего документа указан.")
+    document_number: str | None = Field(
+        description=(
+            "Номер документа. Виден сотруднику, HR-администратору и бухгалтеру (NFR-SEC-002); "
+            "остальным null, даже если указан (has_document)."
+        )
+    )
+    document_date_from: datetime.date | None = Field(
+        description="Виден тем же, кому document_number."
+    )
+    document_date_to: datetime.date | None = Field(
+        description="Виден тем же, кому document_number."
+    )
+    related_request_id: int | None
+    related_kind: RelatedKind | None
+    balance_overrun_confirmed: bool
+    created_by_name: str
+    created_at: datetime.datetime
+    withdrawn_by_name: str | None
+    withdrawn_at: datetime.datetime | None
+
+
+class BalanceOverrunWarning(BaseModel):
+    """Предупреждение, а не ошибка: подача проходит с `confirm_balance_overrun = true`."""
+
+    code: Literal["balance_overrun"]
+    message: str
+    requested: Decimal
+    available: Decimal
+    unit: Unit
+
+
+class TransferDeadlineWarning(BaseModel):
+    """Предупреждение, а не ошибка: перенос проходит с `confirm_deadline_overrun = true`."""
+
+    code: Literal["transfer_deadline"]
+    message: str
+    last_day: datetime.date
+    requested_end: datetime.date
+
+
+class LeaveSubmitConflict(BaseModel):
+    """409 подачи: строка - отказ, объект - предупреждение, которое снимает подтверждение."""
+
+    detail: str | BalanceOverrunWarning
+
+
+class LeaveTransferConflict(BaseModel):
+    """409 переноса: строка - отказ, объект - предупреждение, которое снимает подтверждение."""
+
+    detail: str | TransferDeadlineWarning

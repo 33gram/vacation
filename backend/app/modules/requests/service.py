@@ -14,7 +14,8 @@
 
 Отказы различаются ТИПОМ, а не текстом: «не найден», «нет права», «мешает состояние» и ошибка
 ввода; ошибка ввода называет поля (`LeaveRequestError.problems`), а префикс и код ответа ставит
-эндпоинт (`router.py`).
+эндпоинт (`router.py`). Независимые нарушения ввода собирает `InputProblems` и отказывает один
+раз; календарь, остаток и маршрут идут после, только при чистом вводе (`plan.md` §4 v1.54, (12)).
 
 ГРАНИЦЫ (названы в `plan.md` §4 и в отметке `T-M3-05`): разделение на части (`T-M3-06`), перенос
 (`transfer.py`), отзыв (`T-M3-07`), отгул на часть смены (`T-M3-14`), подтверждение HR для отпуска
@@ -92,6 +93,24 @@ class LeaveRequestError(ValueError):
         return error
 
 
+class InputProblems:
+    """Нарушения ввода, собранные за один проход: одно на поле (первое названное), чтобы отказ
+    назвал все поля сразу, а клиент не получил два текста с одним префиксом."""
+
+    def __init__(self) -> None:
+        self._texts: dict[str, str] = {}
+
+    def add(self, field: str, text: str) -> None:
+        self._texts.setdefault(field, text)
+
+    def __contains__(self, field: str) -> bool:
+        return field in self._texts
+
+    def refuse_if_any(self) -> None:
+        if self._texts:
+            raise LeaveRequestError.of_fields(list(self._texts.items()))
+
+
 class LeaveRequestNotFoundError(LeaveRequestError):
     """Нет сотрудника (подача) или заявки (отзыв, отмена, перенос)."""
 
@@ -137,13 +156,17 @@ def clean_text(value: str | None, *, what: str, field: str) -> str | None:
     """Нормализация текстового поля: `None` остаётся `None`; невидимые символы по краям снимаются
     (`_is_invisible`); строка, пустая ПОСЛЕ нормализации, возвращается как `""` - решает вызывающий:
     у поля, обязательного для вида, это отказ «значение пустое», у неиспользуемого и необязательного
-    поля - то же, что не переданное (`plan.md` §4 v1.46). Символ `NUL` внутри строки отклоняется
-    здесь: драйвер базы отвергает его своей ошибкой (измерено), и без этой проверки ответ был
-    бы 500. `CHECK` базы эти символы не ловит (измерено: из 244 снимаемых база пропускает 223)."""
+    поля - то же, что не переданное (`plan.md` §4 v1.46). Символ `NUL` и одиночный суррогат
+    (`U+D800`-`U+DFFF`, из JSON приходит как `"\\ud800"`) внутри строки отклоняются здесь: драйвер
+    базы отвергает их своей ошибкой (измерено), ответ был бы 500, а текст ошибки драйвера несёт само
+    значение. Отказ значения не повторяет. Снимаемые по краям символы `CHECK` базы ловит не все
+    (измерено: из 244 пропускает 223)."""
     if value is None:
         return None
     if "\x00" in value:
         raise LeaveRequestError(f"{what}: недопустимый символ (NUL)", field=field)
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise LeaveRequestError(f"{what}: недопустимый символ (часть символа)", field=field)
     start, end = 0, len(value)
     while start < end and _is_invisible(value[start]):
         start += 1
@@ -190,10 +213,19 @@ async def create_leave_request(
         raise LeaveRequestError(
             "Вид отсутствия выведен из обращения: подача заявок закрыта", field="leave_type_id"
         )
-    require_not_before_hire(employee, payload.start_date)
-    await _require_not_backdated(session, leave_type, payload.start_date, actor)
+    problems = InputProblems()
+    check_not_before_hire(problems, employee, payload.start_date)
+    await _check_not_backdated(problems, session, leave_type, payload.start_date, actor)
+    fields = _check_fields(problems, payload, leave_type)
+    check_period(
+        problems,
+        leave_type,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        quantity=payload.quantity,
+    )
+    problems.refuse_if_any()
 
-    fields = _validated_fields(payload, leave_type)
     end_date, quantity = await period_and_quantity(
         session,
         leave_type,
@@ -223,112 +255,166 @@ async def create_leave_request(
     return CreatedLeaveRequest(request=request, steps=steps)
 
 
-def require_not_before_hire(employee: Employee, start_date: datetime.date) -> None:
+def check_not_before_hire(
+    problems: InputProblems, employee: Employee, start_date: datetime.date
+) -> None:
     """Отсутствие не начинается раньше даты приёма - отказ всем (п. 58). Общая с переносом."""
     if start_date < employee.hire_date:
-        raise LeaveRequestError(
+        problems.add(
+            "start_date",
             f"Дата начала раньше даты приёма сотрудника ({employee.hire_date:%d.%m.%Y})",
-            field="start_date",
         )
 
 
-async def _require_not_backdated(
-    session: AsyncSession, leave_type: LeaveType, start_date: datetime.date, actor: Account
+async def _check_not_backdated(
+    problems: InputProblems,
+    session: AsyncSession,
+    leave_type: LeaveType,
+    start_date: datetime.date,
+    actor: Account,
 ) -> None:
     """Задним числом подаёт только HR-администратор; больничный - любой, кто вправе подавать:
     номер ЭЛН появляется после начала болезни (п. 58)."""
     if actor.role == HR_ADMIN_ROLE or leave_type.code == SICK_CODE:
         return
     if start_date < await business_today(session):
-        raise LeaveRequestError(
+        problems.add(
+            "start_date",
             "Дата начала раньше сегодняшнего дня: задним числом заявку подаёт HR-администратор",
-            field="start_date",
         )
 
 
-def _validated_fields(payload: LeaveRequestCreate, leave_type: LeaveType) -> dict[str, object]:
-    """Поля, зависящие от вида: нормализация и обязательность; поле, чужое для вида, - отказ."""
-    code = leave_type.code
-    is_time_off = code in TIME_OFF_CODES
-    is_trip = code == BUSINESS_TRIP_CODE
-    if is_time_off:
+def _check_fields(
+    problems: InputProblems, payload: LeaveRequestCreate, leave_type: LeaveType
+) -> dict[str, object]:
+    """Поля, зависящие от вида: нормализация и обязательность; поле, чужое для вида, - нарушение.
+    Возвращённые значения годны, только если нарушений не набралось."""
+
+    def text(value: str | None, *, what: str, field: str) -> str | None:
+        try:
+            return clean_text(value, what=what, field=field)
+        except LeaveRequestError as error:
+            problems.add(field, str(error))
+            return None
+
+    if leave_type.code in TIME_OFF_CODES:
         if payload.basis is None:
-            raise LeaveRequestError("Для отгула нужно указать основание", field="basis")
-    else:
-        _refuse_foreign_fields(
-            ("basis", payload.basis, "Основание указывается только для отгула"),
-            (
+            problems.add("basis", "Для отгула нужно указать основание")
+        elif payload.worked_date is not None and payload.basis not in COMPENSATION_BASES:
+            problems.add(
                 "worked_date",
-                payload.worked_date,
-                "Дата отработанного дня указывается только для отгула",
-            ),
-        )
-    if payload.worked_date is not None and payload.basis not in COMPENSATION_BASES:
-        raise LeaveRequestError(
-            "Дата отработанного дня указывается только при основании-компенсации",
-            field="worked_date",
-        )
-    destination = clean_text(
+                "Дата отработанного дня указывается только при основании-компенсации",
+            )
+    else:
+        if payload.basis is not None:
+            problems.add("basis", "Основание указывается только для отгула")
+        if payload.worked_date is not None:
+            problems.add("worked_date", "Дата отработанного дня указывается только для отгула")
+
+    destination = text(
         payload.trip_destination, what="Место командировки", field="trip_destination"
     )
-    purpose = clean_text(payload.trip_purpose, what="Цель командировки", field="trip_purpose")
-    if is_trip:
+    purpose = text(payload.trip_purpose, what="Цель командировки", field="trip_purpose")
+    if leave_type.code == BUSINESS_TRIP_CODE:
         # Поле ОБЯЗАТЕЛЬНО для вида: пустая строка - отказ «значение пустое», не «не передано».
-        problems = [
-            (field, f"{what}: значение пустое" if value == "" else f"{what}: нужно указать")
-            for field, value, what in (
-                ("trip_destination", destination, "Место командировки"),
-                ("trip_purpose", purpose, "Цель командировки"),
-            )
-            if not value
-        ]
-        if problems:
-            raise LeaveRequestError.of_fields(problems)
+        # Нарушение, уже названное у поля (недопустимый символ), `add` не заменяет.
+        if not destination:
+            problems.add("trip_destination", f"Место командировки: {_missing(destination)}")
+        if not purpose:
+            problems.add("trip_purpose", f"Цель командировки: {_missing(purpose)}")
     else:
         # Поле для вида НЕ используется: пустая (в том числе после нормализации) строка - то же,
         # что не переданное, форма с `""` вместо `null` ложного отказа не получает.
         destination = destination or None
         purpose = purpose or None
-        _refuse_foreign_fields(
-            ("trip_destination", destination, "Место указывается только для командировки"),
-            ("trip_purpose", purpose, "Цель указывается только для командировки"),
-        )
+        if destination is not None:
+            problems.add("trip_destination", "Место указывается только для командировки")
+        if purpose is not None:
+            problems.add("trip_purpose", "Цель указывается только для командировки")
+
     # Номер документа необязателен при подаче (`FR-REQ-005`: блокируется финальное согласование):
     # пустая строка - не переданный номер.
-    number = (
-        clean_text(payload.document_number, what="Номер документа", field="document_number") or None
-    )
+    number = text(payload.document_number, what="Номер документа", field="document_number") or None
+    date_from, date_to = payload.document_date_from, payload.document_date_to
     if not leave_type.requires_document:
         only = "указывается только для вида с документом"
-        _refuse_foreign_fields(
-            ("document_number", number, f"Номер документа {only}"),
-            ("document_date_from", payload.document_date_from, f"Дата начала документа {only}"),
-            ("document_date_to", payload.document_date_to, f"Дата окончания документа {only}"),
-        )
-    if (
-        payload.document_date_from is not None
-        and payload.document_date_to is not None
-        and payload.document_date_to < payload.document_date_from
-    ):
-        raise LeaveRequestError(
-            "Дата окончания документа раньше даты начала", field="document_date_to"
-        )
+        if number is not None:
+            problems.add("document_number", f"Номер документа {only}")
+        if date_from is not None:
+            problems.add("document_date_from", f"Дата начала документа {only}")
+        if date_to is not None:
+            problems.add("document_date_to", f"Дата окончания документа {only}")
+    elif date_from is not None and date_to is not None and date_to < date_from:
+        problems.add("document_date_to", "Дата окончания документа раньше даты начала")
     return {
         "basis": payload.basis,
         "worked_date": payload.worked_date,
         "trip_destination": destination,
         "trip_purpose": purpose,
         "document_number": number,
-        "document_date_from": payload.document_date_from,
-        "document_date_to": payload.document_date_to,
+        "document_date_from": date_from,
+        "document_date_to": date_to,
     }
 
 
-def _refuse_foreign_fields(*fields: tuple[str, object, str]) -> None:
-    """Поле, чужое для вида, заполнено - отказ, называющий каждое такое поле."""
-    problems = [(field, text) for field, value, text in fields if value is not None]
-    if problems:
-        raise LeaveRequestError.of_fields(problems)
+def _missing(value: str | None) -> str:
+    return "значение пустое" if value == "" else "нужно указать"
+
+
+def check_period(
+    problems: InputProblems,
+    leave_type: LeaveType,
+    *,
+    start_date: datetime.date,
+    end_date: datetime.date | None,
+    quantity: Decimal | None,
+) -> None:
+    """Проверки периода, которым не нужен календарь (`plan.md` v1.45); общие с переносом.
+
+    Вид в ЧАСАХ: дата окончания обязательна, а количество - это ЧАСЫ, ввод человека
+    (`FR-DAYOFF-001`); форма «количество дней вместо даты окончания» к нему не применяется. Вид в
+    ДНЯХ: ровно одно из двух - дата окончания (количество считает Система по календарю) ИЛИ
+    количество дней N (дату окончания выводит Система: N-й считаемый день); обе формы вместе или ни
+    одной - отказ, два источника истины недопустимы."""
+    ordered = end_date is not None and end_date >= start_date
+    if end_date is not None and not ordered:
+        problems.add("end_date", "Дата окончания раньше даты начала")
+    if leave_type.unit == "hours":
+        if end_date is None:
+            problems.add(
+                "end_date",
+                "Для вида в часах укажите дату окончания периода и количество часов: количество "
+                "дней вместо даты окончания к нему не применяется, там количество - это часы",
+            )
+        if quantity is None or quantity <= 0:
+            problems.add("quantity", "Для вида в часах нужно указать количество часов больше нуля")
+        elif ordered:
+            # ПОТОЛОК здравого смысла, а не бизнес-правило (`plan.md` §4 v1.46): часов не больше,
+            # чем их в сутках за все календарные дни периода. Длина смены и допустимое число часов -
+            # предмет `T-M3-14`.
+            hours = 24 * ((end_date - start_date).days + 1)
+            if quantity > hours:
+                problems.add(
+                    "quantity",
+                    f"Количество часов ({format_quantity(quantity)}) больше, чем часов в сутках за "
+                    f"период ({hours}): проверьте ввод",
+                )
+        return
+    if quantity is None:
+        if end_date is None:
+            problems.add("end_date", "Укажите дату окончания или количество дней")
+        return
+    # Сначала само количество: ноль и дробное называются своей причиной, а не «обе формы».
+    if quantity <= 0:
+        problems.add("quantity", "Количество дней должно быть больше нуля")
+    elif quantity != quantity.to_integral_value():
+        problems.add("quantity", "Количество дней должно быть целым")
+    elif end_date is not None:
+        problems.add(
+            "quantity",
+            "Укажите либо дату окончания, либо количество дней, но не оба: два источника "
+            "расходились бы",
+        )
 
 
 async def period_and_quantity(
@@ -339,49 +425,12 @@ async def period_and_quantity(
     end_date: datetime.date | None,
     quantity: Decimal | None,
 ) -> tuple[datetime.date, Decimal]:
-    """Дата окончания и количество (`plan.md` v1.45); один расчёт на подачу и перенос
-    (`transfer.py`). Вид в ЧАСАХ: дата окончания обязательна, а количество - это ЧАСЫ, ввод человека
-    (`FR-DAYOFF-001`); форма «количество дней вместо даты окончания» к нему не применяется. Вид в
-    ДНЯХ: ровно одно из двух - дата окончания (количество считает Система по календарю) ИЛИ
-    количество дней N (дату окончания выводит Система: N-й считаемый день); обе формы вместе или ни
-    одной - отказ, два источника истины недопустимы."""
+    """Дата окончания и количество по календарю; один расчёт на подачу и перенос (`transfer.py`).
+    Ввод обязан пройти `check_period`: здесь остаётся только то, что без календаря не узнать."""
     if leave_type.unit == "hours":
-        if end_date is None:
-            raise LeaveRequestError(
-                "Для вида в часах укажите дату окончания периода и количество часов: количество "
-                "дней вместо даты окончания к нему не применяется, там количество - это часы",
-                field="end_date",
-            )
-        _require_period(start_date, end_date)
-        if quantity is None or quantity <= 0:
-            raise LeaveRequestError(
-                "Для вида в часах нужно указать количество часов больше нуля", field="quantity"
-            )
-        # ПОТОЛОК здравого смысла, а не бизнес-правило (`plan.md` §4 v1.46): часов не больше, чем
-        # их в сутках за все календарные дни периода. Длина смены и допустимое число часов -
-        # предмет `T-M3-14`.
-        calendar_days = (end_date - start_date).days + 1
-        if quantity > 24 * calendar_days:
-            raise LeaveRequestError(
-                f"Количество часов ({format_quantity(quantity)}) больше, чем часов в сутках за "
-                f"период ({24 * calendar_days}): проверьте ввод",
-                field="quantity",
-            )
+        assert end_date is not None and quantity is not None
         return end_date, quantity
     rule = leave_type.counted_non_working_days
-    if quantity is not None:
-        # Сначала само количество: ноль и дробное называются своей причиной, а не «обе формы».
-        if quantity <= 0:
-            raise LeaveRequestError("Количество дней должно быть больше нуля", field="quantity")
-        if quantity != quantity.to_integral_value():
-            raise LeaveRequestError("Количество дней должно быть целым", field="quantity")
-    if end_date is not None and quantity is not None:
-        raise LeaveRequestError(
-            "Укажите либо дату окончания, либо количество дней, но не оба: два источника "
-            "расходились бы"
-        )
-    if end_date is None and quantity is None:
-        raise LeaveRequestError("Укажите дату окончания или количество дней")
     if quantity is not None:
         days = int(quantity)
         try:
@@ -390,7 +439,6 @@ async def period_and_quantity(
             raise LeaveRequestError(str(error), field="quantity") from error
         return found, Decimal(days)
     assert end_date is not None
-    _require_period(start_date, end_date)
     days = await count_leave_days(session, start_date, end_date, rule)
     if days <= 0:
         raise LeaveRequestError(
@@ -401,11 +449,6 @@ async def period_and_quantity(
             f"Период слишком длинный ({days} дней): проверьте дату окончания", field="end_date"
         )
     return end_date, Decimal(days)
-
-
-def _require_period(start: datetime.date, end: datetime.date) -> None:
-    if end < start:
-        raise LeaveRequestError("Дата окончания раньше даты начала", field="end_date")
 
 
 async def _check_balance(

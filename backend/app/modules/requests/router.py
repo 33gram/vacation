@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,6 +46,7 @@ from app.modules.requests.service import (
     LeaveRequestPermissionError,
     LeaveRequestStateError,
     create_leave_request,
+    format_quantity,
 )
 from app.modules.requests.transfer import (
     TransferDeadlineNotConfirmedError,
@@ -61,6 +63,7 @@ from app.schemas.leave_request import (
     LeaveTransferCreate,
     TransferDeadlineWarning,
 )
+from app.schemas.types import DbId
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +73,10 @@ _NOT_FOUND = "Заявка не найдена"
 
 # Поле отказа сервиса -> машиночитаемый префикс (`CLAUDE.md`, «Соглашения»). Литералы целиком, а не
 # `f"{field}: "`: по ним сторож `test_field_error_prefixes_guard` сверяет перечень клиента. Поле,
-# которого здесь нет, - `KeyError`; полноту держит `test_every_field_of_a_refusal_has_a_prefix`.
+# которого здесь нет, - `KeyError`, то есть 500. Два теста: перечень совпадает с полями схем
+# (`test_every_field_of_a_refusal_has_a_prefix`), и каждое имя поля, записанное ЛИТЕРАЛОМ в отказах
+# пакета `requests`, в нём есть (`test_every_field_named_in_the_services_has_a_prefix`; имя,
+# собранное во время выполнения, этот тест отклоняет, а не проверяет).
 _FIELD_PREFIXES = {
     "leave_type_id": "leave_type_id: ",
     "start_date": "start_date: ",
@@ -108,8 +114,9 @@ def _conflict_detail(error: Exception) -> str | dict[str, object]:
         return BalanceOverrunWarning(
             code="balance_overrun",
             message=str(error),
-            requested=error.requested,
-            available=error.available,
+            # обычная запись числа: ввод `1e1` иначе ушёл бы клиенту как `1E+1`
+            requested=Decimal(format_quantity(error.requested)),
+            available=Decimal(format_quantity(error.available)),
             unit=error.unit,
         ).model_dump(mode="json")
     if isinstance(error, TransferDeadlineNotConfirmedError):
@@ -163,7 +170,7 @@ async def submit_leave_request(
 
 @router.get("", response_model=list[LeaveRequestOut], responses=error_responses(404))
 async def list_leave_requests(
-    employee_id: int | None = Query(
+    employee_id: DbId | None = Query(
         default=None,
         description=(
             "Чьи заявки. Без параметра - свои; у учётной записи без карточки сотрудника их нет, "
@@ -188,7 +195,7 @@ async def list_leave_requests(
 
 @router.get("/{request_id}", response_model=LeaveRequestOut, responses=error_responses(404))
 async def get_leave_request(
-    request_id: int,
+    request_id: DbId,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(get_current_account),
 ) -> LeaveRequestOut:
@@ -209,7 +216,7 @@ async def get_leave_request(
     ),
 )
 async def cancel_leave_request_endpoint(
-    request_id: int,
+    request_id: DbId,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(get_current_account),
 ) -> LeaveRequestOut:
@@ -230,7 +237,7 @@ async def cancel_leave_request_endpoint(
     responses={**error_responses(400, 404), 409: {"model": LeaveTransferConflict}},
 )
 async def transfer_leave_request(
-    request_id: int,
+    request_id: DbId,
     payload: LeaveTransferCreate,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(get_current_account),

@@ -19,6 +19,7 @@ from app.models.approval_step import ApprovalStep
 from app.models.employee import Employee
 from app.models.leave_request import LeaveRequest
 from app.modules.business_rules import business_day
+from app.modules.calendar.day_count import ProductionCalendarNotLoadedError
 from app.modules.requests.service import (
     BalanceOverrunNotConfirmedError,
     LeaveRequestError,
@@ -31,7 +32,14 @@ from app.modules.requests.transfer import create_transfer_request
 from app.modules.requests.withdrawal import cancel_leave_request
 from app.schemas.leave_request import LeaveRequestCreate, LeaveTransferCreate
 from tests.modules.auth.factories import make_account, make_employee
-from tests.modules.requests.helpers import Ctx, kind_by_code, load_calendar, make_ctx, terminate
+from tests.modules.requests.helpers import (
+    Ctx,
+    delete_default_route,
+    kind_by_code,
+    load_calendar,
+    make_ctx,
+    terminate,
+)
 
 D = datetime.date
 DAY = datetime.timedelta(days=1)
@@ -279,7 +287,25 @@ async def test_a_period_longer_than_the_column_holds_is_a_refusal_not_a_database
     [
         ("unpaid", {"end_date": TODAY - DAY}, ["end_date"]),
         ("unpaid", {"quantity": 0}, ["quantity"]),
-        ("unpaid", {"quantity": 1, "end_date": TODAY}, [None]),
+        ("unpaid", {"quantity": 1, "end_date": TODAY}, ["quantity"]),
+        ("unpaid", {"quantity": None}, ["end_date"]),
+        ("time_off_hours", {"basis": "personal", "quantity": None}, ["end_date", "quantity"]),
+        # несколько независимых нарушений - один отказ (`PR #216 review`, S3)
+        (
+            "unpaid",
+            {"start": D(2019, 12, 31), "end_date": D(2019, 12, 1)},
+            ["start_date", "end_date"],
+        ),
+        (
+            "business_trip",
+            {"start": D(2019, 12, 31), "quantity": 0},
+            ["start_date", "trip_destination", "trip_purpose", "quantity"],
+        ),
+        (
+            "time_off",
+            {"document_number": "1", "quantity": Decimal("1.5"), "end_date": TODAY - DAY},
+            ["basis", "document_number", "end_date", "quantity"],
+        ),
         ("time_off", {}, ["basis"]),
         ("unpaid", {"basis": "personal", "worked_date": TODAY}, ["basis", "worked_date"]),
         ("business_trip", {}, ["trip_destination", "trip_purpose"]),
@@ -299,6 +325,44 @@ async def test_an_input_refusal_names_every_field(db_session, code, extra, field
     await _refused(
         db_session, ctx, await _hr(db_session, ctx), code=code, fields=fields, match=".", **extra
     )
+
+
+async def test_a_transfer_refusal_names_both_fields(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    hr = await _hr(db_session, ctx)
+    request = await _approved_on(db_session, ctx, TODAY + 30 * DAY)  # 7 дней
+    before = await _rows(db_session)
+    past = TODAY - DAY
+
+    for extra, fields in (
+        ({"end_date": past - DAY}, ["start_date", "end_date"]),
+        ({"quantity": 0}, ["start_date", "quantity"]),
+        ({"quantity": 8}, ["start_date", "quantity"]),
+    ):
+        with pytest.raises(LeaveRequestError) as excinfo:
+            await create_transfer_request(
+                db_session, request.id, LeaveTransferCreate(start_date=past, **extra), actor=hr
+            )
+        assert [field for field, _ in excinfo.value.problems] == fields
+    assert await _rows(db_session) == before
+
+
+async def test_the_calendar_and_the_route_are_not_reached_with_a_wrong_input(db_session) -> None:
+    # календарь не загружен и маршрута нет: при чистом вводе отказали бы они
+    ctx = await make_ctx(db_session)
+    own = await _own(db_session, ctx)
+    await delete_default_route(db_session)
+    await _refused(
+        db_session,
+        ctx,
+        own,
+        code="annual_paid",
+        start=TODAY - DAY,
+        fields=["start_date"],
+        match="задним числом",
+    )
+    with pytest.raises(ProductionCalendarNotLoadedError):
+        await _submit(db_session, ctx, own, code="annual_paid")
 
 
 async def test_an_unknown_and_an_inactive_kind_are_refused_on_the_field(db_session) -> None:

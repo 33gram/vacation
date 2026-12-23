@@ -9,14 +9,19 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import datetime
+import json
 import logging
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import DBAPIError
 
+from app.core.logging import JsonFormatter
 from app.db.session import get_engine
 from app.main import app
 from app.models.account import Account
@@ -26,6 +31,7 @@ from app.models.leave_balance_entry import LeaveBalanceEntry
 from app.models.leave_request import LeaveRequest
 from app.models.production_calendar_day import ProductionCalendarDay
 from app.modules.business_rules import business_day
+from app.modules.requests import service
 from app.modules.requests.reservation import ReservationRuleMissingError
 from app.modules.requests.router import _FIELD_PREFIXES
 from app.modules.requests.transfer import TransferChainError
@@ -34,6 +40,7 @@ from tests.modules.auth.factories import bearer_header, make_account, make_emplo
 from tests.modules.requests.helpers import (
     Ctx,
     delete_default_route,
+    give_balance,
     kind_by_code,
     load_calendar,
     make_ctx,
@@ -508,7 +515,7 @@ def test_every_field_of_a_refusal_has_a_prefix() -> None:
             "hr",
             "unpaid",
             {"quantity": 3, "end_date": "2027-03-03"},
-            "Укажите либо дату окончания, либо количество дней, но не оба: два источника "
+            "quantity: Укажите либо дату окончания, либо количество дней, но не оба: два источника "
             "расходились бы",
         ),
     ],
@@ -519,6 +526,118 @@ async def test_an_input_error_is_400_with_the_prefixes_of_the_fields(
     body = await _body(db_session, world.ctx.employee_id, code, **extra)
     response = api_client.post(URL, json=body, headers=world.headers(who))
     assert await _refused(db_session, response, 400) == detail
+
+
+def test_every_field_named_in_the_services_has_a_prefix() -> None:
+    """Имя поля в отказе - `field=...` или первый аргумент `problems.add(...)` - есть в перечне.
+    Переменная допустима только как параметр охватывающей функции: её значение названо у
+    вызывающего. Поле, собранное иначе, тест отклоняет: проверить его он не может."""
+    named: set[str] = set()
+
+    def visit(node: ast.AST, params: frozenset[str], where: str) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            spec = node.args
+            names = {arg.arg for arg in (*spec.posonlyargs, *spec.args, *spec.kwonlyargs)}
+            params = params | names
+        if isinstance(node, ast.Call):
+            fields = [keyword.value for keyword in node.keywords if keyword.arg == "field"]
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "problems"
+            ):
+                fields.append(node.args[0])
+            for field in fields:
+                if isinstance(field, ast.Constant) and isinstance(field.value, str):
+                    named.add(field.value)
+                else:
+                    known = isinstance(field, ast.Name) and field.id in params
+                    assert known, f"{where}:{field.lineno}: имя поля не литерал"
+        for child in ast.iter_child_nodes(node):
+            visit(child, params, where)
+
+    for path in sorted(Path(service.__file__).parent.glob("*.py")):
+        visit(ast.parse(path.read_text(encoding="utf-8")), frozenset(), path.name)
+
+    assert named == _FIELD_PREFIXES.keys()
+
+
+@pytest.mark.parametrize(
+    ("code", "field", "extra"),
+    [
+        ("sick", "document_number", {}),
+        ("business_trip", "trip_destination", {"trip_purpose": "Запуск"}),
+        ("business_trip", "trip_purpose", {"trip_destination": "Казань"}),
+    ],
+)
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff"])
+async def test_a_lone_surrogate_is_400_and_the_value_is_nowhere(
+    db_session, api_client, world, caplog, code, field, extra, bad
+) -> None:
+    body = await _body(db_session, world.ctx.employee_id, code, **extra, **{field: NUMBER + bad})
+    headers = {**world.headers("hr"), "content-type": "application/json"}
+    with caplog.at_level(logging.DEBUG):
+        response = api_client.post(URL, content=json.dumps(body), headers=headers)
+        detail = await _refused(db_session, response, 400)
+    assert detail.startswith(f"{field}: ") and "недопустимый символ" in detail
+    assert NUMBER not in detail
+    assert NUMBER not in "\n".join(map(JsonFormatter().format, caplog.records))
+
+
+async def test_a_database_failure_does_not_put_the_parameters_into_the_log(
+    db_session, api_client, world, monkeypatch
+) -> None:
+    # Отказ базы на `INSERT` устроен снятием предела количества: `numeric field overflow`.
+    # Сервер пишет в журнал трассировку необработанной ошибки - её и форматируем.
+    monkeypatch.setattr(service, "QUANTITY_LIMIT", 10**9)
+    body = await _body(db_session, world.ctx.employee_id, "sick", days=100_001, **DOCUMENT)
+    with pytest.raises(DBAPIError, match="numeric field overflow") as excinfo:
+        await api_client.post(URL, json=body, headers=world.headers("hr"))
+    record = logging.LogRecord(
+        "uvicorn.error", logging.ERROR, "", 0, "x", None, (excinfo.type, excinfo.value, excinfo.tb)
+    )
+    written = JsonFormatter().format(record)
+
+    assert "INSERT INTO leave_requests" in written
+    assert NUMBER not in written
+    assert "datetime.date(" not in written and "100001" not in written
+
+
+async def test_a_violated_constraint_does_not_put_the_row_into_the_log(
+    db_session, api_client, world, monkeypatch, caplog
+) -> None:
+    # Текст драйвера у `CHECK` несёт строку целиком (`Failing row contains`), и `hide_parameters`
+    # его не скрывает: держит общий обработчик `IntegrityError`, который текста не пишет.
+    monkeypatch.setattr(service, "PENDING", "bogus")
+    body = await _body(db_session, world.ctx.employee_id, "sick", **DOCUMENT)
+    with caplog.at_level(logging.DEBUG):
+        response = await api_client.post(URL, json=body, headers=world.headers("hr"))
+    written = "\n".join(map(JsonFormatter().format, caplog.records))
+
+    assert response.status_code == 409
+    assert "Unhandled IntegrityError" in written
+    assert NUMBER not in written + response.text
+
+
+async def test_an_id_beyond_int32_is_422_in_all_six_places(db_session, api_client, world) -> None:
+    headers = world.headers("hr")
+
+    async def codes(value: int) -> list[int]:
+        body = await _body(db_session, world.ctx.employee_id)
+        responses = [
+            await api_client.get(f"{URL}/{value}", headers=headers),
+            await api_client.post(f"{URL}/{value}/cancel", headers=headers),
+            await api_client.post(f"{URL}/{value}/transfer", json=TRANSFER, headers=headers),
+            await api_client.get(URL, params={"employee_id": value}, headers=headers),
+            await api_client.post(URL, json={**body, "employee_id": value}, headers=headers),
+            await api_client.post(URL, json={**body, "leave_type_id": value}, headers=headers),
+        ]
+        return [response.status_code for response in responses]
+
+    assert await codes(2**31 - 1) == [404, 404, 404, 404, 404, 400]
+    assert await codes(2**31) == [422] * 6
+    assert await codes(0) == [422] * 6
 
 
 async def test_an_input_error_of_a_transfer_names_the_field_that_was_sent(
@@ -625,6 +744,28 @@ async def test_the_overrun_of_the_balance_is_a_warning_and_passes_when_confirmed
     )
     assert confirmed.status_code == 201
     assert confirmed.json()["balance_overrun_confirmed"] is True
+
+
+async def test_the_numbers_of_the_warning_are_written_plainly(
+    db_session, api_client, world
+) -> None:
+    # `1e1` - допустимая запись десяти, но `Decimal` повторил бы её клиенту как `1E+1`
+    # (`available` из базы - как `5.00`)
+    day = START.isoformat()
+    hours = await kind_by_code(db_session, "time_off_hours")
+    await give_balance(db_session, world.ctx, hours, 5)
+    body = await _body(
+        db_session,
+        world.ctx.employee_id,
+        "time_off_hours",
+        end_date=day,
+        quantity="1e1",
+        basis="personal",
+    )
+    response = api_client.post(URL, json=body, headers=world.headers("hr"))
+    detail = await _refused(db_session, response, 409)
+    assert (detail["requested"], detail["available"]) == ("10", "5")
+    assert detail["message"].startswith("Запрошено 10, доступно 5 ")
 
 
 async def test_an_employee_hired_in_the_future_gets_the_warning_not_an_error(

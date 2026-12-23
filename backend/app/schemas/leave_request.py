@@ -22,6 +22,7 @@ from app.models.leave_request import (
     LEAVE_REQUEST_STATUSES,
 )
 from app.schemas.leave_type import Unit
+from app.schemas.types import DbId
 
 Basis = Literal[*LEAVE_REQUEST_BASES]
 Status = Literal[*LEAVE_REQUEST_STATUSES]
@@ -31,8 +32,8 @@ RelatedKind = Literal[*LEAVE_REQUEST_RELATED_KINDS]
 class LeaveRequestCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    employee_id: int
-    leave_type_id: int
+    employee_id: DbId
+    leave_type_id: DbId
     start_date: datetime.date
     # Дата окончания ИЛИ количество дней - ровно одно из двух у вида в днях (`FR-REQ-001`); у вида
     # в часах дата окончания обязательна, а количество - это ЧАСЫ (`FR-DAYOFF-001`).

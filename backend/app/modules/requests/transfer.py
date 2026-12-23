@@ -30,6 +30,7 @@ v1.52, `requirements.md` v1.56, раздел 13 п. 54-57 - решения за�
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,12 +47,14 @@ from app.modules.business_rules.business_day import business_today
 from app.modules.business_rules.service import LEAVE_USAGE_DEADLINE_MONTHS, get_int
 from app.modules.requests.service import (
     CreatedLeaveRequest,
+    InputProblems,
     LeaveRequestError,
     LeaveRequestPermissionError,
     LeaveRequestStateError,
+    check_not_before_hire,
+    check_period,
     format_quantity,
     period_and_quantity,
-    require_not_before_hire,
 )
 from app.modules.requests.withdrawal import (
     can_withdraw_or_cancel,
@@ -119,9 +122,21 @@ async def create_transfer_request(
         )
     await refuse_open_related(session, original)
 
+    problems = InputProblems()
     if payload.start_date < today:
-        raise LeaveRequestError("Новая дата начала раньше сегодняшнего дня", field="start_date")
-    require_not_before_hire(employee, payload.start_date)
+        problems.add("start_date", "Новая дата начала раньше сегодняшнего дня")
+    check_not_before_hire(problems, employee, payload.start_date)
+    check_period(
+        problems,
+        leave_type,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        quantity=payload.quantity,
+    )
+    # Введённое количество сравнивается до расчёта, выведенное из дат - после него.
+    if payload.quantity is not None and payload.quantity > original.quantity:
+        problems.add("quantity", _too_many_days(payload.quantity, original))
+    problems.refuse_if_any()
     end_date, quantity = await period_and_quantity(
         session,
         leave_type,
@@ -132,12 +147,7 @@ async def create_transfer_request(
     if (payload.start_date, end_date) == (original.start_date, original.end_date):
         raise LeaveRequestError("Новый период совпадает с исходным: переносить нечего")
     if quantity > original.quantity:
-        raise LeaveRequestError(
-            f"Дней в переносе ({format_quantity(quantity)}) больше, чем в исходной заявке "
-            f"({format_quantity(original.quantity)}): дополнительные дни подаются отдельной "
-            "заявкой",
-            field="quantity" if payload.quantity is not None else "end_date",
-        )
+        raise LeaveRequestError(_too_many_days(quantity, original), field="end_date")
     last_day = await usage_deadline(session, original)
     if last_day is not None and end_date > last_day and not payload.confirm_deadline_overrun:
         raise TransferDeadlineNotConfirmedError(last_day=last_day, requested_end=end_date)
@@ -160,6 +170,13 @@ async def create_transfer_request(
         await session.flush()
         steps = await create_approval_steps(session, transfer, now=now or utcnow())
     return CreatedLeaveRequest(request=transfer, steps=steps)
+
+
+def _too_many_days(quantity: Decimal, original: LeaveRequest) -> str:
+    return (
+        f"Дней в переносе ({format_quantity(quantity)}) больше, чем в исходной заявке "
+        f"({format_quantity(original.quantity)}): дополнительные дни подаются отдельной заявкой"
+    )
 
 
 async def usage_deadline(session: AsyncSession, request: LeaveRequest) -> datetime.date | None:

@@ -50,6 +50,9 @@ EXPECTED_COLUMNS = (
     *BALANCE_COLUMNS,
 )
 
+# Разделители колонок CSV (`FR-EMP-003/9`): Excel с русскими настройками пишет точку с запятой.
+CSV_DELIMITERS = (",", ";")
+
 # Жёсткие лимиты на загруженный файл (NFR-SCALE-001: штат до 750
 # человек — запас с кратным отрывом, не больше). `MAX_FILE_SIZE_BYTES`
 # меряет размер файла КАК ЗАГРУЖЕН — для XLSX это СЖАТЫЙ размер архива,
@@ -145,6 +148,27 @@ def _is_blank_row(values: dict[str, str | None]) -> bool:
     return all(v is None for v in values.values())
 
 
+def _csv_delimiter(source: io.StringIO) -> str:
+    """Разделитель колонок: тот из `CSV_DELIMITERS`, при котором в заголовке есть все ожидаемые
+    колонки (`FR-EMP-003/9`). Строки данных не читаются и на выбор не влияют."""
+    found: dict[str, list[str]] = {}
+    for delimiter in CSV_DELIMITERS:
+        source.seek(0)
+        header = next(csv.reader(source, delimiter=delimiter), None)
+        if header is None:
+            raise ImportFileError("Файл пуст")
+        found[delimiter] = [column for column in EXPECTED_COLUMNS if column in header]
+        if len(found[delimiter]) == len(EXPECTED_COLUMNS):
+            return delimiter
+    closest = max(CSV_DELIMITERS, key=lambda delimiter: len(found[delimiter]))
+    missing = [column for column in EXPECTED_COLUMNS if column not in found[closest]]
+    raise ImportFileError(
+        f"Отсутствуют обязательные колонки: {', '.join(missing)}. Колонки в CSV разделяются "
+        "запятой или точкой с запятой; если в файле другой разделитель, загрузите его в "
+        "формате XLSX"
+    )
+
+
 def _parse_csv(content: bytes) -> list[ParsedRow]:
     try:
         text = content.decode("utf-8-sig")
@@ -153,14 +177,15 @@ def _parse_csv(content: bytes) -> list[ParsedRow]:
         raise ImportFileError(
             "Файл не в кодировке UTF-8: сохраните файл как CSV UTF-8 и загрузите снова"
         ) from None
+    source = io.StringIO(text)
     try:
-        lines = list(csv.reader(io.StringIO(text)))
+        delimiter = _csv_delimiter(source)
+        source.seek(0)
+        lines = list(csv.reader(source, delimiter=delimiter))
     except csv.Error:  # концы строк CR, ячейка длиннее предела модуля `csv`
         raise ImportFileError(
             "Не удалось разобрать CSV-файл: сохраните файл как CSV UTF-8 и загрузите снова"
         ) from None
-    if not lines:
-        raise ImportFileError("Файл пуст")
     header, *data = lines
     _require_expected_columns(header)
 

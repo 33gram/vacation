@@ -1,16 +1,20 @@
-"""Импорт сотрудников: `NUL`, суррогат и чужая кодировка (`T-M1-66`, `plan.md` §4 v1.55, (3))."""
+"""Импорт сотрудников: `NUL`, суррогат, чужая кодировка и разделитель колонок (`T-M1-66`,
+`plan.md` §4 v1.56, (3))."""
 
 from __future__ import annotations
 
+import csv
 import io
 import logging
 import zipfile
+from decimal import Decimal
 
 import pytest
 from openpyxl import Workbook
 from sqlalchemy import select
 
 from app.models.employee import Employee
+from app.models.leave_balance_entry import LeaveBalanceEntry
 from app.modules.employees.import_parsing import EXPECTED_COLUMNS, ImportFileError, _parse_csv
 from tests.modules.auth.factories import bearer_header, make_account, make_department
 
@@ -147,3 +151,83 @@ async def test_xlsx_escape_notation_stays_plain_text(upload, db_session) -> None
         select(Employee.full_name).where(Employee.personnel_number == "UN-1")
     )
     assert stored.scalar_one() == "Имя _xD800_"
+
+
+# --- Разделитель колонок (`FR-EMP-003/9`, `requirements.md` §13 п. 62) ---
+
+
+def _delimited(delimiter: str, *rows: list[str]) -> str:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
+    writer.writerows([list(EXPECTED_COLUMNS), *rows])
+    return buffer.getvalue()
+
+
+def test_fr_emp_003_9_a_semicolon_file_keeps_commas_inside_a_value() -> None:
+    # Запятых в данных больше, чем точек с запятой: выбор по данным ошибся бы.
+    position = "Инженер, ведущий," + "," * 40
+    content = _delimited(";", _row(1, position=position))
+    assert content.count(",") > content.count(";")
+
+    [row] = _parse_csv(content.encode())
+
+    assert row.values["position"] == position
+    assert row.values["email"] == "un1@company.local"
+
+
+def test_fr_emp_003_9_a_comma_file_keeps_semicolons_inside_quotes() -> None:
+    position = "Инженер; ведущий" + ";" * 40
+    content = _delimited(",", _row(1, position=position))
+    assert content.count(";") > content.count(",")
+
+    [row] = _parse_csv(content.encode())
+
+    assert row.values["position"] == position
+
+
+def test_fr_emp_003_9_a_bom_before_a_semicolon_header_is_accepted() -> None:
+    [row] = _parse_csv(_delimited(";", _row(1)).encode("utf-8-sig"))
+
+    assert row.values["full_name"] == "Импортов Иван"
+
+
+def test_fr_emp_003_9_another_delimiter_is_refused_with_a_way_out() -> None:
+    with pytest.raises(ImportFileError) as excinfo:
+        _parse_csv(_delimited("\t", _row(1)).encode())
+
+    text = str(excinfo.value)
+    for expected in (*EXPECTED_COLUMNS, "запятой или точкой с запятой", "XLSX"):
+        assert expected in text
+
+
+@pytest.mark.parametrize("delimiter", [",", ";"])
+def test_fr_emp_003_9_a_missing_column_is_named_alone(delimiter) -> None:
+    header = [column for column in EXPECTED_COLUMNS if column != "email"]
+
+    with pytest.raises(ImportFileError) as excinfo:
+        _parse_csv(delimiter.join(header).encode())
+
+    assert str(excinfo.value).startswith("Отсутствуют обязательные колонки: email. ")
+
+
+def test_fr_emp_003_9_an_unsupported_balance_column_is_still_refused() -> None:
+    header = ";".join([*EXPECTED_COLUMNS, "initial_balance_time_off_hours"])
+
+    with pytest.raises(ImportFileError, match="initial_balance_time_off_hours"):
+        _parse_csv(header.encode())
+
+
+async def test_fr_emp_003_9_excel_decimal_comma_in_a_semicolon_file(upload, db_session) -> None:
+    # Excel с русскими настройками пишет дробь через запятую и кавычек при «;» не ставит.
+    content = _delimited(";", _row(1, initial_balance_annual_paid="12,5"))
+    assert ";12,5;" in content
+
+    response = await upload(content.encode("utf-8-sig"))
+
+    assert response.json()["errors"] == []
+    quantities = await db_session.execute(
+        select(LeaveBalanceEntry.quantity)
+        .join(Employee, Employee.id == LeaveBalanceEntry.employee_id)
+        .where(Employee.personnel_number == "UN-1")
+    )
+    assert quantities.scalars().all() == [Decimal("12.50")]

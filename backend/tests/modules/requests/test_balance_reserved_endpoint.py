@@ -26,14 +26,14 @@ async def _setup(db_session):
     return ctx, kind
 
 
-async def _submit(db_session, ctx, kind, days: int, **extra):
+async def _submit(db_session, ctx, kind, days: int, *, start=START, **extra):
     return await create_leave_request(
         db_session,
         LeaveRequestCreate(
             employee_id=ctx.employee_id,
             leave_type_id=kind.id,
-            start_date=START,
-            end_date=START + datetime.timedelta(days=days - 1),
+            start_date=start,
+            end_date=start + datetime.timedelta(days=days - 1),
             **extra,
         ),
         actor=await db_session.get_one(Account, ctx.hr_account_id),
@@ -57,7 +57,7 @@ async def test_the_balance_shows_the_sum_of_the_requests_on_approval(
 ) -> None:
     ctx, kind = await _setup(db_session)
     await _submit(db_session, ctx, kind, 10)
-    await _submit(db_session, ctx, kind, 5)
+    await _submit(db_session, ctx, kind, 5, start=START + datetime.timedelta(days=30))
 
     _, block = await _block(api_client, db_session, ctx, kind)
 
@@ -79,7 +79,9 @@ async def test_without_requests_the_reserved_value_is_zero_not_absent(
 async def test_a_rejected_request_is_not_in_the_reserved_value(api_client, db_session) -> None:
     ctx, kind = await _setup(db_session)
     kept = await _submit(db_session, ctx, kind, 10)
-    dropped = await _submit(db_session, ctx, kind, 7)
+    dropped = await _submit(
+        db_session, ctx, kind, 7, start=START + datetime.timedelta(days=30)
+    )
     dropped.request.status = "rejected"
     await db_session.flush()
 

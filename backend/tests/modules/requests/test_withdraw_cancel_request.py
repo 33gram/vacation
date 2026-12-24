@@ -47,6 +47,8 @@ from tests.modules.requests.helpers import (
 )
 
 START = datetime.date(2026, 7, 1)
+NEXT = START + datetime.timedelta(days=30)  # вторая заявка: даты не пересекаются (`T-M3-42`)
+THIRD = START + datetime.timedelta(days=100)
 NOW = datetime.datetime(2026, 12, 16, 9, 0, tzinfo=datetime.UTC)
 
 
@@ -64,15 +66,17 @@ async def _acc(session, account_id: int) -> Account:
     return account
 
 
-async def _pending(session, ctx: Ctx, kind, *, days: int = 14) -> LeaveRequest:
+async def _pending(
+    session, ctx: Ctx, kind, *, days: int = 14, start: datetime.date = START
+) -> LeaveRequest:
     """Заявка «На согласовании», поданная HR от имени сотрудника (автор - HR)."""
     created = await create_leave_request(
         session,
         LeaveRequestCreate(
             employee_id=ctx.employee_id,
             leave_type_id=kind.id,
-            start_date=START,
-            end_date=START + datetime.timedelta(days=days - 1),
+            start_date=start,
+            end_date=start + datetime.timedelta(days=days - 1),
             confirm_balance_overrun=True,
         ),
         actor=await session.get_one(Account, ctx.hr_account_id),
@@ -81,8 +85,10 @@ async def _pending(session, ctx: Ctx, kind, *, days: int = 14) -> LeaveRequest:
     return created.request
 
 
-async def _approved(session, ctx: Ctx, kind) -> LeaveRequest:
-    request = await _pending(session, ctx, kind)
+async def _approved(
+    session, ctx: Ctx, kind, *, start: datetime.date = START
+) -> LeaveRequest:
+    request = await _pending(session, ctx, kind, start=start)
     request.status = "approved"  # переход пишет T-M3-22; эндпоинта ещё нет
     await session.flush()
     return request
@@ -514,7 +520,7 @@ async def test_a_pending_transfer_also_blocks_the_cancellation(db_session) -> No
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
     original = await _approved(db_session, ctx, kind)
-    other = await _pending(db_session, ctx, kind)
+    other = await _pending(db_session, ctx, kind, start=NEXT)
     other.related_request_id = original.id
     other.related_kind = "transfer"
     await db_session.flush()
@@ -783,7 +789,7 @@ async def test_supersede_replaces_the_original_for_the_kinds_with_a_rule(
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session)
     original = await _approved(db_session, ctx, kind)
-    related = await _approved(db_session, ctx, kind)
+    related = await _approved(db_session, ctx, kind, start=NEXT)
     related.related_request_id = original.id
     related.related_kind = related_kind
     await db_session.flush()
@@ -804,8 +810,8 @@ async def test_supersede_refuses_a_request_without_a_link_and_the_kinds_without_
     with pytest.raises(SupersedeError, match="не связанная"):
         await supersede_original_request(db_session, plain)
 
-    original = await _approved(db_session, ctx, kind)
-    related = await _approved(db_session, ctx, kind)
+    original = await _approved(db_session, ctx, kind, start=NEXT)
+    related = await _approved(db_session, ctx, kind, start=THIRD)
     related.related_request_id = original.id
     related.related_kind = "extension"
     await db_session.flush()
@@ -871,7 +877,7 @@ async def test_a_pending_cancellation_is_not_in_the_reserve_and_does_not_make_it
     kind = await make_kind(db_session)
     await give_balance(db_session, ctx, kind, 28)
     original = await _approved(db_session, ctx, kind)
-    other = await _pending(db_session, ctx, kind, days=7)  # обычная заявка держит 7
+    other = await _pending(db_session, ctx, kind, days=7, start=NEXT)  # обычная заявка держит 7
     cancellation = (
         await create_cancellation_request(
             db_session, original.id, actor=await _acc(db_session, ctx.own_account_id)

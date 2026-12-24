@@ -46,14 +46,16 @@ from tests.modules.requests.helpers import (
 
 D = datetime.date
 START = D(2026, 7, 1)
+NEXT = D(2026, 9, 1)  # вторая заявка того же сотрудника: даты не пересекаются (`T-M3-42`)
+THIRD = D(2026, 11, 1)
 
 
-def _payload(ctx: Ctx, kind, *, days: int = 28, **extra) -> LeaveRequestCreate:
+def _payload(ctx: Ctx, kind, *, days: int = 28, start: D = START, **extra) -> LeaveRequestCreate:
     return LeaveRequestCreate(
         employee_id=ctx.employee_id,
         leave_type_id=kind.id,
-        start_date=START,
-        end_date=START + datetime.timedelta(days=days - 1),
+        start_date=start,
+        end_date=start + datetime.timedelta(days=days - 1),
         **extra,
     )
 
@@ -84,10 +86,10 @@ async def test_three_requests_of_28_days_on_one_balance_the_second_needs_a_confi
 
     first = await _submit(db_session, ctx, kind)
     with pytest.raises(BalanceOverrunNotConfirmedError) as second:
-        await _submit(db_session, ctx, kind)
-    confirmed = await _submit(db_session, ctx, kind, confirm_balance_overrun=True)
+        await _submit(db_session, ctx, kind, start=NEXT)
+    confirmed = await _submit(db_session, ctx, kind, start=NEXT, confirm_balance_overrun=True)
     with pytest.raises(BalanceOverrunNotConfirmedError) as third:
-        await _submit(db_session, ctx, kind)
+        await _submit(db_session, ctx, kind, start=THIRD)
 
     assert first.request.balance_overrun_confirmed is False
     assert (second.value.requested, second.value.available) == (Decimal(28), Decimal(0))
@@ -138,7 +140,7 @@ async def test_the_reserve_is_per_employee_and_per_kind(db_session) -> None:
 
     # Чужой сотрудник и другой вид резерва не видят: оба укладываются в свой остаток.
     await _submit(db_session, other, kind)
-    await _submit(db_session, ctx, other_kind)
+    await _submit(db_session, ctx, other_kind, start=NEXT)
 
     assert await reserved_quantity(db_session, ctx.employee_id, kind.id) == Decimal(28)
     assert await reserved_quantity(db_session, other.employee_id, kind.id) == Decimal(28)
@@ -188,7 +190,13 @@ async def test_the_overrun_does_not_block_any_kind_it_asks_for_the_confirmation(
 
     by_days = await _submit(db_session, ctx, days_kind, confirm_balance_overrun=True)
     by_hours = await _submit(
-        db_session, ctx, hours_kind, days=1, quantity=Decimal("4.50"), confirm_balance_overrun=True
+        db_session,
+        ctx,
+        hours_kind,
+        days=1,
+        start=NEXT,
+        quantity=Decimal("4.50"),
+        confirm_balance_overrun=True,
     )
 
     assert by_days.request.balance_overrun_confirmed is True
@@ -213,7 +221,7 @@ async def test_the_main_kind_is_accrued_before_the_balance_is_read(db_session) -
 
     created = await _submit(db_session, ctx, main, days=7)
     with pytest.raises(BalanceOverrunNotConfirmedError):
-        await _submit(db_session, ctx, main, days=28)
+        await _submit(db_session, ctx, main, days=28, start=NEXT)
 
     assert created.request.balance_overrun_confirmed is False
     assert await get_total_balance(db_session, ctx.employee_id, main.id) > Decimal(0)
@@ -353,11 +361,12 @@ async def test_the_number_of_days_instead_of_the_end_date_gives_exactly_that_num
 ) -> None:
     # ИНВАРИАНТ, связывающий обе формы: дата окончания, выведенная из N, при прямом подсчёте даёт
     # ровно N. Период с 1 мая 2026 (праздник, выходные внутри) и с началом на празднике.
-    ctx = await make_ctx(db_session)
     await load_calendar(db_session)
     kind = await make_kind(db_session, counted=counted, tracked=False)
 
     for n in (1, 2, 5, 14):
+        # Начало на празднике нужно каждому случаю, поэтому сотрудник у каждого свой (`T-M3-42`).
+        ctx = await make_ctx(db_session)
         created = await _submit_by_count(db_session, ctx, kind, Decimal(n), start=D(2026, 5, 1))
         request = created.request
         assert request.quantity == Decimal(n)
@@ -879,6 +888,7 @@ async def test_the_reverse_count_at_the_limit_of_dates_is_a_refusal_of_the_servi
 async def test_the_direct_count_at_the_limit_of_dates_does_not_overflow(db_session) -> None:
     # Прямое направление на предельной дате не переполняется: период кончается 9999-12-31.
     ctx = await make_ctx(db_session)
+    other = await make_ctx(db_session)  # предельная дата нужна обеим заявкам
     await load_calendar(db_session, years=(9999,))
     all_kind = await make_kind(db_session, counted="all", tracked=False)
     none_kind = await make_kind(db_session, counted="none", tracked=False)
@@ -894,7 +904,7 @@ async def test_the_direct_count_at_the_limit_of_dates_does_not_overflow(db_sessi
     by_none = await create_leave_request(
         db_session,
         LeaveRequestCreate(
-            employee_id=ctx.employee_id, leave_type_id=none_kind.id,
+            employee_id=other.employee_id, leave_type_id=none_kind.id,
             start_date=D(9999, 12, 20), end_date=D(9999, 12, 31),
         ),
         actor=await db_session.get_one(Account, ctx.hr_account_id),
@@ -923,7 +933,7 @@ async def test_a_pending_related_request_makes_the_reserve_refuse_loudly(db_sess
     kind = await make_kind(db_session)
     await give_balance(db_session, ctx, kind, 56)
     first = await _submit(db_session, ctx, kind)
-    related = await _submit(db_session, ctx, kind, confirm_balance_overrun=True)
+    related = await _submit(db_session, ctx, kind, start=NEXT, confirm_balance_overrun=True)
     related.request.related_request_id = first.request.id
     related.request.related_kind = "extension"
     await db_session.flush()
@@ -931,7 +941,7 @@ async def test_a_pending_related_request_makes_the_reserve_refuse_loudly(db_sess
     with pytest.raises(ReservationRuleMissingError) as excinfo:
         await reserved_quantity(db_session, ctx.employee_id, kind.id)
     with pytest.raises(ReservationRuleMissingError):
-        await _submit(db_session, ctx, kind, days=1)
+        await _submit(db_session, ctx, kind, days=1, start=THIRD)
 
     for adressee in ("T-M3-06", "T-M3-11"):
         assert adressee in str(excinfo.value)
@@ -946,7 +956,9 @@ async def test_a_pending_cancellation_or_transfer_holds_no_days_and_does_not_ref
     kind = await make_kind(db_session)
     await give_balance(db_session, ctx, kind, 56)
     first = await _submit(db_session, ctx, kind)
-    related = await _submit(db_session, ctx, kind, days=7, confirm_balance_overrun=True)
+    related = await _submit(
+        db_session, ctx, kind, days=7, start=NEXT, confirm_balance_overrun=True
+    )
     related.request.related_request_id = first.request.id
     related.request.related_kind = related_kind
     await db_session.flush()
@@ -960,7 +972,7 @@ async def test_a_related_request_that_is_not_pending_does_not_stop_the_reserve(d
     kind = await make_kind(db_session)
     await give_balance(db_session, ctx, kind, 56)
     first = await _submit(db_session, ctx, kind)
-    related = await _submit(db_session, ctx, kind, confirm_balance_overrun=True)
+    related = await _submit(db_session, ctx, kind, start=NEXT, confirm_balance_overrun=True)
     related.request.related_request_id = first.request.id
     related.request.related_kind = "cancellation"
     related.request.status = "approved"
@@ -979,7 +991,7 @@ async def test_the_related_request_of_another_employee_or_kind_does_not_stop_the
     for who, k in ((ctx, kind), (other, kind), (ctx, other_kind)):
         await give_balance(db_session, who, k, 56)
     first = await _submit(db_session, other, kind)
-    related = await _submit(db_session, other, kind, confirm_balance_overrun=True)
+    related = await _submit(db_session, other, kind, start=NEXT, confirm_balance_overrun=True)
     related.request.related_request_id = first.request.id
     related.request.related_kind = "extension"
     await db_session.flush()

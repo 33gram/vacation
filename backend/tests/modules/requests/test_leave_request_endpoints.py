@@ -189,9 +189,9 @@ async def test_the_table_of_rights(db_session, api_client, world, who) -> None:
     approved = await _leave(db_session, world)
 
     if on_self is not None:
-        body = await _body(db_session, own_card)
+        body = await _body(db_session, own_card, start=D(2027, 7, 1))
         assert (await api_client.post(URL, json=body, headers=headers)).status_code == on_self
-    body = await _body(db_session, ctx.employee_id)
+    body = await _body(db_session, ctx.employee_id, start=D(2027, 9, 1))
     got = {
         "submit": await api_client.post(URL, json=body, headers=headers),
         "list": await api_client.get(
@@ -835,7 +835,7 @@ async def test_a_broken_route_is_409_for_the_person_and_the_details_are_in_the_l
     expected = (
         "route: Маршрут согласования для этой заявки не настроен: обратитесь к администратору"
     )
-    body = await _body(db_session, world.ctx.employee_id)
+    body = await _body(db_session, world.ctx.employee_id, start=D(2027, 9, 1))
     calls = (
         lambda: api_client.post(URL, json=body, headers=headers),
         lambda: api_client.post(f"{URL}/{approved}/cancel", headers=headers),
@@ -902,6 +902,8 @@ async def test_damaged_data_is_not_turned_into_a_refusal(db_session, api_client,
         related_request_id=first,
         related_kind="extension",
     )
-    body = await _body(db_session, world.ctx.employee_id, "annual_paid")
+    body = await _body(
+        db_session, world.ctx.employee_id, "annual_paid", start=D(2027, 9, 1)
+    )
     with pytest.raises(ReservationRuleMissingError):
         await api_client.post(URL, json=body, headers=headers)

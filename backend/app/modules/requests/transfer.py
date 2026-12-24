@@ -1,5 +1,6 @@
 """Сервис переноса согласованного отпуска (T-M3-08, `FR-REQ-004`, `BR-6`; правила - `plan.md` §4
-v1.52, `requirements.md` v1.56, раздел 13 п. 54-57 - решения заказчика от 22.12.2026).
+v1.52, `requirements.md` v1.56, раздел 13 п. 54-57 - решения заказчика от 22.12.2026; пересечение
+дат - v1.57, `T-M3-42`).
 
 `create_transfer_request` создаёт НОВУЮ связанную заявку (`related_kind = 'transfer'`) по маршруту
 заново; исходная НЕ меняется и становится `superseded` при согласовании переноса
@@ -7,8 +8,9 @@ v1.52, `requirements.md` v1.56, раздел 13 п. 54-57 - решения за�
 
 Право, блокировка исходной, «отмена - не отсутствие» и «нет открытой связанной» - общие с отменой
 (`withdrawal.py`), расчёт периода и количества - общий с подачей (`service.period_and_quantity`).
-Порядок захвата строк тот же, что у отмены: блокируется ОДНА строка, исходная; остальные заявки
-цепочки читаются без блокировки (даты начала сервис не меняет).
+Порядок захвата строк - «заявка -> сотрудник» (`plan.md` §4 v1.57, «Пересечение дат», (5)):
+исходная, затем, после проверки права, строка сотрудника; остальные заявки цепочки читаются без
+блокировки (даты начала сервис не меняет).
 
 Остаток НЕ проверяется: дни уже согласованы, а больше исходного перенос не просит (п. 55).
 
@@ -23,8 +25,7 @@ v1.52, `requirements.md` v1.56, раздел 13 п. 54-57 - решения за�
 
 ГРАНИЦЫ: исходный отпуск начался между созданием и согласованием переноса - `T-M3-22`; часть не
 менее 14 дней при уменьшении числа дней - `T-M3-06`; реквизиты документа не копируются, их вносит
-`T-M3-09`; списание и возврат дней - `T-M3-34`; статус сотрудника читается без блокировки, как при
-подаче.
+`T-M3-09`; списание и возврат дней - `T-M3-34`.
 """
 
 from __future__ import annotations
@@ -37,12 +38,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.time_utils import utcnow
 from app.models.account import Account
-from app.models.employee import Employee
 from app.models.leave_request import APPROVED, PENDING, RELATED_TRANSFER, LeaveRequest
 from app.models.leave_type import LeaveType
 from app.modules.approvals.routing import create_approval_steps
 from app.modules.balances.accrual import add_months
-from app.modules.balances.service import BalanceEntryError, get_working_year
+from app.modules.balances.service import BalanceEntryError, get_working_year, lock_employee
 from app.modules.business_rules.business_day import business_today
 from app.modules.business_rules.service import LEAVE_USAGE_DEADLINE_MONTHS, get_int
 from app.modules.requests.service import (
@@ -55,6 +55,7 @@ from app.modules.requests.service import (
     check_period,
     format_quantity,
     period_and_quantity,
+    refuse_overlap,
 )
 from app.modules.requests.withdrawal import (
     can_withdraw_or_cancel,
@@ -105,7 +106,9 @@ async def create_transfer_request(
     if original.status != APPROVED:
         raise LeaveRequestStateError("Перенести можно только согласованную заявку")
     require_absence(original)
-    employee = await session.get_one(Employee, original.employee_id)
+    # Под замком и перечитана, как при подаче; строка есть - на неё ссылается заявка.
+    employee = await lock_employee(session, original.employee_id)
+    assert employee is not None
     if employee.employment_status == "terminated":
         # Перенос создаёт новое отсутствие (`FR-EMP-004/1`); исключение п. 52 - только для отмены.
         raise LeaveRequestStateError("Сотрудник уволен: перенос отпуска от его имени закрыт")
@@ -148,6 +151,15 @@ async def create_transfer_request(
         raise LeaveRequestError("Новый период совпадает с исходным: переносить нечего")
     if quantity > original.quantity:
         raise LeaveRequestError(_too_many_days(quantity, original), field="end_date")
+    # До предупреждения о сроке, как при подаче - до предупреждения об остатке.
+    await refuse_overlap(
+        session,
+        employee_id=original.employee_id,
+        leave_type=leave_type,
+        start_date=payload.start_date,
+        end_date=end_date,
+        original_id=original.id,
+    )
     last_day = await usage_deadline(session, original)
     if last_day is not None and end_date > last_day and not payload.confirm_deadline_overrun:
         raise TransferDeadlineNotConfirmedError(last_day=last_day, requested_end=end_date)

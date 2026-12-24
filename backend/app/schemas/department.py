@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict
 
+from app.schemas.types import DbId, SafeText
+
 
 class DepartmentOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -15,8 +17,8 @@ class DepartmentOut(BaseModel):
 
 
 class DepartmentCreate(BaseModel):
-    name: str
-    parent_id: int | None = None
+    name: SafeText
+    parent_id: DbId | None = None
     # `head_employee_id` намеренно отсутствует: подразделение всегда
     # создаётся без руководителя — иначе Систему нельзя развернуть с
     # нуля (назначить некого, пока не создана ни одна карточка).
@@ -24,6 +26,6 @@ class DepartmentCreate(BaseModel):
 
 
 class DepartmentUpdate(BaseModel):
-    name: str
-    parent_id: int | None = None
-    head_employee_id: int | None = None
+    name: SafeText
+    parent_id: DbId | None = None
+    head_employee_id: DbId | None = None

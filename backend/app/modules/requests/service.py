@@ -34,6 +34,7 @@ from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.text_safety import forbidden_character
 from app.core.time_utils import utcnow
 from app.models.account import Account
 from app.models.approval_step import ApprovalStep
@@ -156,16 +157,16 @@ def clean_text(value: str | None, *, what: str, field: str) -> str | None:
     """Нормализация текстового поля: `None` остаётся `None`; невидимые символы по краям снимаются
     (`_is_invisible`); строка, пустая ПОСЛЕ нормализации, возвращается как `""` - решает вызывающий:
     у поля, обязательного для вида, это отказ «значение пустое», у неиспользуемого и необязательного
-    поля - то же, что не переданное (`plan.md` §4 v1.46). Символ `NUL` и одиночный суррогат
-    (`U+D800`-`U+DFFF`, из JSON приходит как `"\\ud800"`) внутри строки отклоняются здесь: драйвер
-    базы отвергает их своей ошибкой (измерено), ответ был бы 500, а текст ошибки драйвера несёт само
-    значение. Отказ значения не повторяет. Снимаемые по краям символы `CHECK` базы ловит не все
-    (измерено: из 244 пропускает 223)."""
+    поля - то же, что не переданное (`plan.md` §4 v1.46). Символ `NUL` и одиночный суррогат внутри
+    строки отклоняются здесь (`core/text_safety.forbidden_character`): поля заявки объявлены
+    обычной строкой, а не `SafeText`, чтобы отказ нёс префикс поля. Отказ значения не повторяет.
+    Снимаемые по краям символы `CHECK` базы ловит не все (измерено: из 244 пропускает 223)."""
     if value is None:
         return None
-    if "\x00" in value:
+    forbidden = forbidden_character(value)
+    if forbidden == "NUL":
         raise LeaveRequestError(f"{what}: недопустимый символ (NUL)", field=field)
-    if any("\ud800" <= char <= "\udfff" for char in value):
+    if forbidden == "surrogate":
         raise LeaveRequestError(f"{what}: недопустимый символ (часть символа)", field=field)
     start, end = 0, len(value)
     while start < end and _is_invisible(value[start]):

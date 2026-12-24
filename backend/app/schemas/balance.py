@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.models.leave_balance_entry import LEAVE_BALANCE_ENTRY_TYPES
 from app.schemas.leave_type import Unit
+from app.schemas.types import DbId, SafeText
 
 # Выведен из того же кортежа, что и `CheckConstraint` таблицы: источник значений один, схема
 # OpenAPI получает перечисление (TS-клиент - union). Приём как в `schemas/leave_type.py`.
@@ -107,9 +108,9 @@ class BalanceAdjustRequest(BaseModel):
     пустая строка и одни пробелы отклоняются сервисом. Рабочий год клиент не
     присылает: его определяет модуль `balances` по `entry_date`."""
 
-    leave_type_id: int
+    leave_type_id: DbId
     quantity: Decimal = Field(max_digits=7, decimal_places=2)
-    reason: str
+    reason: SafeText
     entry_date: datetime.date | None = Field(
         default=None,
         description=(

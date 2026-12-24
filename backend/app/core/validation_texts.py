@@ -29,6 +29,11 @@ from typing import Any
 
 FALLBACK_TEXT = "Недопустимое значение."
 
+# `NUL` или одиночный суррогат в тексте: свой тип ошибки (`schemas/types.py`) и `string_unicode`
+# самого pydantic (так на суррогат отвечает строка с ограничениями - длиной, шаблоном).
+UNSAFE_TEXT_TYPE = "unsafe_text"
+_UNSAFE_TEXT = "Недопустимый символ: введите значение заново."
+
 _CYRILLIC = re.compile(r"[А-Яа-яЁё]")
 _VALUE_ERROR_PREFIX = "Value error, "
 
@@ -91,6 +96,8 @@ _OBJECT = "Тело запроса должно быть объектом."
 _BY_TYPE: dict[str, str | _Builder] = {
     "missing": "Обязательное поле.",
     "string_type": "Значение должно быть строкой.",
+    UNSAFE_TEXT_TYPE: _UNSAFE_TEXT,
+    "string_unicode": _UNSAFE_TEXT,
     "int_type": _INTEGER,
     "int_parsing": _INTEGER,
     "int_from_float": _INTEGER,

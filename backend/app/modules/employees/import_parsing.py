@@ -146,16 +146,26 @@ def _is_blank_row(values: dict[str, str | None]) -> bool:
 
 
 def _parse_csv(content: bytes) -> list[ParsedRow]:
-    text = content.decode("utf-8-sig")
-    reader = csv.reader(io.StringIO(text))
     try:
-        header = next(reader)
-    except StopIteration:
-        raise ImportFileError("Файл пуст") from None
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Кодировка не угадывается: неверная догадка молча испортила бы ФИО (`plan.md` §4 v1.55).
+        raise ImportFileError(
+            "Файл не в кодировке UTF-8: сохраните файл как CSV UTF-8 и загрузите снова"
+        ) from None
+    try:
+        lines = list(csv.reader(io.StringIO(text)))
+    except csv.Error:  # концы строк CR, ячейка длиннее предела модуля `csv`
+        raise ImportFileError(
+            "Не удалось разобрать CSV-файл: сохраните файл как CSV UTF-8 и загрузите снова"
+        ) from None
+    if not lines:
+        raise ImportFileError("Файл пуст")
+    header, *data = lines
     _require_expected_columns(header)
 
     rows = []
-    for row_number, raw_row in enumerate(reader, start=2):
+    for row_number, raw_row in enumerate(data, start=2):
         cells = [cell.strip() or None for cell in raw_row]
         values = _row_values(header, cells)
         if _is_blank_row(values):

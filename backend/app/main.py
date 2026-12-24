@@ -1,5 +1,5 @@
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -13,6 +13,7 @@ from app.core.config import get_settings
 from app.core.health import router as health_router
 from app.core.logging import configure_logging
 from app.core.security import warm_dummy_password_hash_cache
+from app.core.text_safety import forbidden_character
 from app.core.validation_texts import russian_message
 from app.db.session import get_session_factory
 from app.modules.admin.business_rules_router import router as business_rules_router
@@ -137,6 +138,20 @@ async def _handle_import_file_error(_: Request, exc: ImportFileError) -> JSONRes
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
+_UNSAFE_KEY = "[недопустимый ключ]"
+
+
+def _safe_loc(loc: Sequence[int | str] | None) -> list[int | str]:
+    """`loc` ошибки 422, в котором ключ из запроса с недопустимым символом заменён постоянной
+    подписью (`plan.md` §4 v1.55). Суррогат в `loc` pydantic сам меняет на U+FFFD (измерено)."""
+    return [
+        _UNSAFE_KEY
+        if isinstance(item, str) and (forbidden_character(item) or "\ufffd" in item)
+        else item
+        for item in loc or ()
+    ]
+
+
 @app.exception_handler(RequestValidationError)
 async def _handle_request_validation_error(
     _: Request, exc: RequestValidationError
@@ -189,7 +204,8 @@ async def _handle_request_validation_error(
     вложенного тела последний элемент `loc` — КЛЮЧ ИЗ ЗАПРОСА КЛИЕНТА (`["body", "values",
     "<ключ>"]` у параметров бизнес-правил). Утечки нет: свой ввод возвращается своему же
     клиенту, а без ключа ошибку не положить под поле формы. Но это граница списка, заведённого
-    ради `NFR-SEC-004`: присланная строка в ответе есть, и она только в `loc`, не в `msg`.
+    ради `NFR-SEC-004`: присланная строка в ответе есть, и она только в `loc`, не в `msg`. Ключ с
+    недопустимым символом не повторяется и там (`_safe_loc`, `T-M1-66`).
 
     Код ответа остаётся 422, форма — `{"detail": [...]}`: это ровно то, что
     уже описывает `openapi-export`/сгенерированный клиент, а не новый
@@ -198,7 +214,11 @@ async def _handle_request_validation_error(
     Из присланного тела в этом обработчике ничего не логируется — утечка в
     лог та же утечка (`NFR-SEC-004`)."""
     sanitized_errors = [
-        {"loc": error.get("loc"), "msg": russian_message(error), "type": error.get("type")}
+        {
+            "loc": _safe_loc(error.get("loc")),
+            "msg": russian_message(error),
+            "type": error.get("type"),
+        }
         for error in exc.errors()
     ]
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(sanitized_errors)})

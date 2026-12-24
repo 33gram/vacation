@@ -67,6 +67,7 @@ from app.schemas.balance import (
     LeaveTypeBalanceOut,
 )
 from app.schemas.errors import AUTH_RESPONSES, error_responses
+from app.schemas.types import DbId
 
 router = APIRouter(
     prefix="/api/employees/{employee_id}/balances", tags=["balances"], responses=AUTH_RESPONSES
@@ -76,7 +77,7 @@ _require_balance_editor = require_roles("hr_admin")
 
 @router.get("", response_model=EmployeeBalancesOut, responses=error_responses(400, 404))
 async def get_employee_balances(
-    employee_id: int,
+    employee_id: DbId,
     as_of: datetime.date | None = Query(
         default=None,
         description=(
@@ -269,7 +270,7 @@ async def get_employee_balances(
     responses=error_responses(400, 404),
 )
 async def adjust_employee_balance(
-    employee_id: int,
+    employee_id: DbId,
     payload: BalanceAdjustRequest,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(_require_balance_editor),

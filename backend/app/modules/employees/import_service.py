@@ -86,6 +86,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.text_safety import forbidden_character
 from app.models.account import Account
 from app.models.department import Department
 from app.models.employee import WORK_SCHEDULE_TYPES, Employee
@@ -94,7 +95,12 @@ from app.modules.auth.rbac import MAX_MANAGEMENT_CHAIN_DEPTH
 from app.modules.balances.service import BalanceEntryError, import_initial_balance
 from app.modules.business_rules.business_day import business_today
 from app.modules.employees.employee_service import lock_management_chain
-from app.modules.employees.import_parsing import BALANCE_COLUMNS, ImportFileError, ParsedRow
+from app.modules.employees.import_parsing import (
+    BALANCE_COLUMNS,
+    EXPECTED_COLUMNS,
+    ImportFileError,
+    ParsedRow,
+)
 from app.modules.employees.unique_violations import unique_violation_field
 
 # Гонка на personnel_number/email (см. докстринг модуля) сходится за
@@ -252,9 +258,18 @@ def _validate_rows(
 
     for row in rows:
         row_errors: list[RowError] = []
-        values = row.values
+        values = dict(row.values)
 
-        missing = [f for f in _REQUIRED_FIELDS if not values.get(f)]
+        # `NUL` или суррогат: ошибка на саму ячейку, дальше она считается пустой, чтобы другие
+        # проверки не отозвались на неё вторым текстом и не повторили её значение.
+        unsafe = [f for f in EXPECTED_COLUMNS if forbidden_character(values.get(f) or "")]
+        for field_name in unsafe:
+            row_errors.append(
+                RowError(row.row_number, field_name, "недопустимый символ, введите значение заново")
+            )
+            values[field_name] = None
+
+        missing = [f for f in _REQUIRED_FIELDS if not values.get(f) and f not in unsafe]
         for field_name in missing:
             row_errors.append(
                 RowError(row.row_number, field_name, "обязательное поле не заполнено")

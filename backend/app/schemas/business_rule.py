@@ -6,6 +6,8 @@ import datetime
 
 from pydantic import BaseModel, Field
 
+from app.schemas.types import SafeText
+
 
 class BusinessRuleOut(BaseModel):
     """Параметр реестра. `value` - строка в формате `value_type` (как в таблице и как её
@@ -30,4 +32,4 @@ class BusinessRulesUpdate(BaseModel):
     """Набор «ключ - значение» (форма параметров правится целиком). Значения - СТРОКИ в
     формате параметра (`"28"`, `"12-17"`); число JSON отклоняется схемой (422)."""
 
-    values: dict[str, str] = Field(min_length=1)
+    values: dict[SafeText, SafeText] = Field(min_length=1)

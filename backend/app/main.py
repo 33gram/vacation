@@ -1,4 +1,5 @@
 import logging
+import traceback
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 
@@ -7,7 +8,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.core.config import get_settings
 from app.core.health import router as health_router
@@ -235,8 +236,9 @@ async def _handle_unexpected_integrity_error(request: Request, exc: IntegrityErr
     ограничения). Этот обработчик — на случай, если такой путь забудет
     это сделать (как ранее `import_service` при исчерпании повторов) или
     столкнётся с ограничением вне карты `unique_violations`: без него
-    клиент получил бы 500, а лог — трассировку asyncpg, чей `str()`
-    содержит DETAIL с реальным значением поля (NFR-SEC-001/002).
+    клиент получил бы общий 500 (`_handle_database_error` ниже) вместо
+    409. Текст asyncpg несёт DETAIL с реальным значением поля
+    (NFR-SEC-001/002).
 
     Поэтому `str(exc)` не попадает НИКУДА — ни в ответ, ни в лог; только
     имя поля, если оно известно `unique_violations` (взято по имени
@@ -250,4 +252,37 @@ async def _handle_unexpected_integrity_error(request: Request, exc: IntegrityErr
     return JSONResponse(
         status_code=409,
         content={"detail": "Конфликт с уже существующими данными. Попробуйте ещё раз."},
+    )
+
+
+@app.exception_handler(DBAPIError)
+async def _handle_database_error(request: Request, exc: DBAPIError) -> JSONResponse:
+    """Последний рубеж (`T-M1-66`, `plan.md` §4 v1.55): ошибка базы, которую не предотвратила
+    проверка ввода. Без него исключение уходит в uvicorn, а тот пишет трассировку с текстом:
+    драйвер называет в нём отвергнутый аргумент (ФИО, e-mail, логин), `hide_parameters` этого не
+    скрывает (`NFR-SEC-001/002/004`).
+
+    В журнал идут классы ошибок, SQLSTATE, метод и путь запроса и стек вызовов; текст самого
+    исключения, `orig`, `__cause__` и `__context__` - никуда. Стек берётся `format_tb` (файл,
+    строка, функция, строка исходного кода), а не `exc_info`: тот печатает и текст исключения, и
+    всю цепочку вложенных. `IntegrityError` - подкласс, его обрабатывает свой обработчик выше.
+
+    ГРАНИЦА: другие необработанные исключения (не `DBAPIError`) uvicorn пишет с текстом, как и
+    прежде; сюда не попадают ошибки старта приложения и задач Celery."""
+    driver_error = exc.orig.__cause__ or exc.orig if exc.orig is not None else None
+    logger.error(
+        "Database error (class=%s, driver_class=%s, sqlstate=%s, request=%s %s)\n%s",
+        type(exc).__name__,
+        type(driver_error).__name__,
+        getattr(exc.orig, "sqlstate", None),
+        request.method,
+        request.url.path,
+        "".join(traceback.format_tb(exc.__traceback__)),
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Внутренняя ошибка сервера. Повторите попытку позже или обратитесь к "
+            "администратору."
+        },
     )

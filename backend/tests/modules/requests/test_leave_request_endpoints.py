@@ -586,22 +586,30 @@ async def test_a_lone_surrogate_is_400_and_the_value_is_nowhere(
 
 
 async def test_a_database_failure_does_not_put_the_parameters_into_the_log(
-    db_session, api_client, world, monkeypatch
+    db_session, api_client, world, monkeypatch, caplog
 ) -> None:
     # Отказ базы на `INSERT` устроен снятием предела количества: `numeric field overflow`.
-    # Сервер пишет в журнал трассировку необработанной ошибки - её и форматируем.
+    # Отвечает и пишет в журнал общий обработчик `DBAPIError` (`T-M1-66`).
     monkeypatch.setattr(service, "QUANTITY_LIMIT", 10**9)
     body = await _body(db_session, world.ctx.employee_id, "sick", days=100_001, **DOCUMENT)
-    with pytest.raises(DBAPIError, match="numeric field overflow") as excinfo:
-        await api_client.post(URL, json=body, headers=world.headers("hr"))
-    record = logging.LogRecord(
-        "uvicorn.error", logging.ERROR, "", 0, "x", None, (excinfo.type, excinfo.value, excinfo.tb)
-    )
-    written = JsonFormatter().format(record)
+    with caplog.at_level(logging.INFO):
+        response = await api_client.post(URL, json=body, headers=world.headers("hr"))
+    written = "\n".join(map(JsonFormatter().format, caplog.records))
 
-    assert "INSERT INTO leave_requests" in written
-    assert NUMBER not in written
+    assert response.status_code == 500
+    assert "sqlstate=22003, request=POST /api/leave-requests" in written
+    assert NUMBER not in written + response.text
     assert "datetime.date(" not in written and "100001" not in written
+
+
+async def test_the_text_of_a_database_error_hides_the_parameters(db_session) -> None:
+    # `hide_parameters` у движка: вне HTTP-запроса (старт приложения, Celery) обработчика нет, и
+    # текст ошибки попал бы в журнал.
+    with pytest.raises(DBAPIError, match="division by zero") as excinfo:
+        await db_session.execute(text("SELECT 1 / 0, CAST(:number AS text)"), {"number": NUMBER})
+
+    assert "SELECT 1 / 0" in str(excinfo.value)
+    assert NUMBER not in str(excinfo.value)
 
 
 async def test_a_violated_constraint_does_not_put_the_row_into_the_log(

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.security import exceeds_bcrypt_input_limit, hash_password
+from app.core.text_safety import forbidden_character
 from app.models.account import Account
 from app.modules.auth.password_policy import MAX_PASSWORD_BYTES
 from app.modules.auth.repository import count_active_system_admins
@@ -37,6 +38,16 @@ def _reject_oversized_bootstrap_password(password: str) -> None:
         )
 
 
+def _reject_unsafe_bootstrap_login(login: str) -> None:
+    """Байты не в UTF-8 в переменной окружения приходят суррогатами: до проверки такой логин доходил
+    до драйвера базы, и трассировка старта несла его в журнал (`T-M1-66`, ревью PR #217)."""
+    if forbidden_character(login) is not None:
+        raise RuntimeError(
+            "BOOTSTRAP_ADMIN_LOGIN contains a character the database does not accept "
+            "(is the environment variable valid UTF-8?)"
+        )
+
+
 async def ensure_bootstrap_admin(session: AsyncSession) -> None:
     """Создаёт локальную учётную запись `system_admin` из
     `BOOTSTRAP_ADMIN_LOGIN`/`BOOTSTRAP_ADMIN_PASSWORD`, если в `accounts`
@@ -56,6 +67,7 @@ async def ensure_bootstrap_admin(session: AsyncSession) -> None:
         return
 
     settings = get_settings()
+    _reject_unsafe_bootstrap_login(settings.bootstrap_admin_login)
     _reject_oversized_bootstrap_password(settings.bootstrap_admin_password)
     account = Account(
         employee_id=None,

@@ -316,6 +316,30 @@ async def test_a_password_with_unusual_characters_still_works(send) -> None:
     assert (await send("POST", "/api/auth/login/local", login)).status_code == 200
 
 
+async def test_a_replacement_character_in_a_value_is_stored_as_sent(send, db_session) -> None:
+    # U+FFFD - обычный символ: подписью заменяется только КЛЮЧ запроса с ним (`_safe_loc`).
+    name = "\ufffdИванов\ufffd Иван\ufffd"
+
+    response = await send("POST", "/api/employees", {**_CARD, "full_name": name})
+
+    assert response.status_code == 201, response.text
+    assert response.json()["full_name"] == name
+    assert (await db_session.get(Employee, response.json()["id"])).full_name == name
+
+
+async def test_spaces_around_a_password_are_part_of_it(send, db_session) -> None:
+    # Политика пробелов в НОВОМ пароле не допускает, поэтому хэш записан напрямую.
+    password = " Qwerty!2345xZ "
+    await make_account(db_session, login="pr-spaces", password_hash=hash_password(password))
+
+    async def login(value: str) -> int:
+        body = {"login": "pr-spaces", "password": value}
+        return (await send("POST", "/api/auth/login/local", body)).status_code
+
+    assert await login(password) == 200
+    assert await login(password.strip()) == 401
+
+
 def test_the_predicate_names_the_character() -> None:
     assert forbidden_character("Ёжик 😀\t\n\u200b\ufffd\uffff") is None
     assert forbidden_character("") is None

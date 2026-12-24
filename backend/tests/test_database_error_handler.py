@@ -1,4 +1,4 @@
-"""Последний рубеж `DBAPIError` (`T-M1-66`, `plan.md` §4 v1.55) на НАСТОЯЩЕМ uvicorn: ответ и
+"""Последний рубеж ошибок базы (`T-M1-66`, `plan.md` §4 v1.56, (4б)) на НАСТОЯЩЕМ uvicorn: ответ и
 журнал - и запись обработчика, и то, что пишет сам сервер. Тестовый ASGI-клиент второго не видит.
 
 Ошибка настоящая: запрос к базе с одиночным суррогатом, текст драйвера несёт отвергнутое значение
@@ -7,20 +7,16 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import logging
-from collections.abc import AsyncIterator
 
-import httpx
 import pytest
-import uvicorn
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError, SQLAlchemyError
 
 from app.db.session import get_db_session
 from app.main import app
 from tests.fake_integrity_error import fake_integrity_error
+from tests.live_server import served
 
 _VALUE = "Выдуманный Пётр"
 _CONTEXT = "значение-из-вложенного-исключения"
@@ -41,24 +37,6 @@ class _FailingSession:
             )
 
 
-@contextlib.asynccontextmanager
-async def _served() -> AsyncIterator[httpx.AsyncClient]:
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off", ws="none", log_config=None)
-    )
-    task = asyncio.create_task(server.serve())
-    try:
-        while not server.started:
-            assert not task.done(), "uvicorn не поднялся"
-            await asyncio.sleep(0.01)
-        port = server.servers[0].sockets[0].getsockname()[1]
-        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
-            yield client
-    finally:
-        server.should_exit = True
-        await task
-
-
 @pytest.fixture
 def failing_session(db_session):
     app.dependency_overrides[get_db_session] = lambda: _FailingSession(db_session)
@@ -72,7 +50,7 @@ async def test_a_database_error_leaves_no_value_in_the_answer_or_the_log(
     failing_session, caplog
 ) -> None:
     caplog.set_level(logging.INFO)
-    async with _served() as client:
+    async with served() as client:
         response = await client.get("/healthz")
 
     assert response.status_code == 500
@@ -86,7 +64,7 @@ async def test_a_database_error_leaves_no_value_in_the_answer_or_the_log(
 
 
 async def test_the_log_still_says_which_request_failed_and_where(failing_session, caplog) -> None:
-    async with _served() as client:
+    async with served() as client:
         await client.get("/healthz")
 
     [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
@@ -101,9 +79,9 @@ async def test_without_the_handler_the_server_writes_the_value(
     failing_session, caplog, monkeypatch
 ) -> None:
     # Контроль: проверка выше умеет краснеть - без обработчика значения в журнале есть.
-    monkeypatch.delitem(app.exception_handlers, DBAPIError)
+    monkeypatch.delitem(app.exception_handlers, SQLAlchemyError)
     monkeypatch.setattr(app, "middleware_stack", None)
-    async with _served() as client:
+    async with served() as client:
         assert (await client.get("/healthz")).status_code == 500
     app.middleware_stack = None
 
@@ -118,12 +96,30 @@ async def test_an_integrity_error_keeps_its_own_handler(db_session, caplog) -> N
 
     app.dependency_overrides[get_db_session] = _Conflict
     try:
-        async with _served() as client:
+        async with served() as client:
             response = await client.get("/healthz")
     finally:
         app.dependency_overrides.pop(get_db_session, None)
 
-    assert issubclass(IntegrityError, DBAPIError)
+    assert issubclass(IntegrityError, SQLAlchemyError)
     assert response.status_code == 409
     assert "Unhandled IntegrityError" in caplog.text
     assert "Database error" not in caplog.text
+
+
+async def test_an_error_of_sqlalchemy_itself_is_500_without_its_text(caplog) -> None:
+    # Не ошибка драйвера: например, `PendingRollbackError` повторяет в своём тексте исходную.
+    class _Broken:
+        async def execute(self, _statement):
+            raise InvalidRequestError(_VALUE)
+
+    app.dependency_overrides[get_db_session] = _Broken
+    try:
+        async with served() as client:
+            response = await client.get("/healthz")
+    finally:
+        app.dependency_overrides.pop(get_db_session, None)
+
+    assert response.status_code == 500
+    assert "class=InvalidRequestError" in caplog.text
+    assert _VALUE not in caplog.text + response.text

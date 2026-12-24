@@ -181,22 +181,23 @@ def _parse_csv(content: bytes) -> list[ParsedRow]:
     try:
         delimiter = _csv_delimiter(source)
         source.seek(0)
-        lines = list(csv.reader(source, delimiter=delimiter))
+        reader = csv.reader(source, delimiter=delimiter)
+        header = next(reader)
+        _require_expected_columns(header)
+
+        # Потоком, без списка всех строк: 5 МиБ пустых строк заняли бы 367 МиБ (измерено).
+        rows = []
+        for row_number, raw_row in enumerate(reader, start=2):
+            cells = [cell.strip() or None for cell in raw_row]
+            values = _row_values(header, cells)
+            if _is_blank_row(values):
+                continue
+            rows.append(ParsedRow(row_number=row_number, values=values))
+        return rows
     except csv.Error:  # концы строк CR, ячейка длиннее предела модуля `csv`
         raise ImportFileError(
             "Не удалось разобрать CSV-файл: сохраните файл как CSV UTF-8 и загрузите снова"
         ) from None
-    header, *data = lines
-    _require_expected_columns(header)
-
-    rows = []
-    for row_number, raw_row in enumerate(data, start=2):
-        cells = [cell.strip() or None for cell in raw_row]
-        values = _row_values(header, cells)
-        if _is_blank_row(values):
-            continue
-        rows.append(ParsedRow(row_number=row_number, values=values))
-    return rows
 
 
 def _xlsx_cell_to_str(cell: object) -> str | None:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import tracemalloc
 import zipfile
 from decimal import Decimal
 
@@ -125,6 +126,19 @@ async def test_a_csv_the_parser_cannot_read_is_refused_as_a_whole(upload, conten
 
     assert response.status_code == 400
     assert response.json()["detail"].startswith("Не удалось разобрать CSV-файл")
+
+
+def test_blank_lines_do_not_pile_up_in_memory() -> None:
+    # Список всех строк занимал на таком файле в 13 раз больше памяти, чем поток.
+    content = _csv().encode() + b"\n" * 2**16
+    tracemalloc.start()
+    try:
+        assert _parse_csv(content) == []
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 10 * len(content)  # измерено: потоком 5 размеров файла, списком 70
 
 
 def test_an_empty_csv_and_a_utf8_bom_behave_as_before() -> None:

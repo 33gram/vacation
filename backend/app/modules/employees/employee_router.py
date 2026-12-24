@@ -48,6 +48,7 @@ from app.schemas.employee import (
     ImportSummary,
 )
 from app.schemas.errors import AUTH_RESPONSES, error_responses
+from app.schemas.types import DbId
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,7 @@ async def import_employees_endpoint(
 
 @router.get("/{employee_id}", response_model=EmployeeOut, responses=error_responses(404))
 async def get_employee(
-    employee_id: int,
+    employee_id: DbId,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(get_current_account),
 ) -> EmployeeOut:
@@ -157,7 +158,7 @@ async def get_employee(
     responses=error_responses(400, 404, 409),
 )
 async def update_employee(
-    employee_id: int,
+    employee_id: DbId,
     payload: EmployeeUpdate,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(_require_employee_admin),
@@ -189,7 +190,7 @@ async def update_employee(
     responses=error_responses(400, 404),
 )
 async def deactivate_employee(
-    employee_id: int,
+    employee_id: DbId,
     payload: EmployeeDeactivate,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(_require_employee_admin),

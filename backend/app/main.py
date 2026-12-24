@@ -1,5 +1,6 @@
 import logging
-from collections.abc import AsyncIterator
+import traceback
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -7,14 +8,16 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.core.config import get_settings
 from app.core.health import router as health_router
 from app.core.logging import configure_logging
 from app.core.security import warm_dummy_password_hash_cache
+from app.core.text_safety import forbidden_character
 from app.core.validation_texts import russian_message
-from app.db.session import get_session_factory
+from app.db.session import DatabaseUnavailableError, get_session_factory
 from app.modules.admin.business_rules_router import router as business_rules_router
 from app.modules.admin.ldap_settings_router import router as ldap_settings_router
 from app.modules.admin.production_calendar_router import router as production_calendar_router
@@ -137,6 +140,20 @@ async def _handle_import_file_error(_: Request, exc: ImportFileError) -> JSONRes
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
+_UNSAFE_KEY = "[недопустимый ключ]"
+
+
+def _safe_loc(loc: Sequence[int | str] | None) -> list[int | str]:
+    """`loc` ошибки 422, в котором ключ из запроса с недопустимым символом заменён постоянной
+    подписью (`plan.md` §4 v1.55). Суррогат в `loc` pydantic сам меняет на U+FFFD (измерено)."""
+    return [
+        _UNSAFE_KEY
+        if isinstance(item, str) and (forbidden_character(item) or "\ufffd" in item)
+        else item
+        for item in loc or ()
+    ]
+
+
 @app.exception_handler(RequestValidationError)
 async def _handle_request_validation_error(
     _: Request, exc: RequestValidationError
@@ -189,7 +206,8 @@ async def _handle_request_validation_error(
     вложенного тела последний элемент `loc` — КЛЮЧ ИЗ ЗАПРОСА КЛИЕНТА (`["body", "values",
     "<ключ>"]` у параметров бизнес-правил). Утечки нет: свой ввод возвращается своему же
     клиенту, а без ключа ошибку не положить под поле формы. Но это граница списка, заведённого
-    ради `NFR-SEC-004`: присланная строка в ответе есть, и она только в `loc`, не в `msg`.
+    ради `NFR-SEC-004`: присланная строка в ответе есть, и она только в `loc`, не в `msg`. Ключ с
+    недопустимым символом не повторяется и там (`_safe_loc`, `T-M1-66`).
 
     Код ответа остаётся 422, форма — `{"detail": [...]}`: это ровно то, что
     уже описывает `openapi-export`/сгенерированный клиент, а не новый
@@ -198,7 +216,11 @@ async def _handle_request_validation_error(
     Из присланного тела в этом обработчике ничего не логируется — утечка в
     лог та же утечка (`NFR-SEC-004`)."""
     sanitized_errors = [
-        {"loc": error.get("loc"), "msg": russian_message(error), "type": error.get("type")}
+        {
+            "loc": _safe_loc(error.get("loc")),
+            "msg": russian_message(error),
+            "type": error.get("type"),
+        }
         for error in exc.errors()
     ]
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(sanitized_errors)})
@@ -215,8 +237,9 @@ async def _handle_unexpected_integrity_error(request: Request, exc: IntegrityErr
     ограничения). Этот обработчик — на случай, если такой путь забудет
     это сделать (как ранее `import_service` при исчерпании повторов) или
     столкнётся с ограничением вне карты `unique_violations`: без него
-    клиент получил бы 500, а лог — трассировку asyncpg, чей `str()`
-    содержит DETAIL с реальным значением поля (NFR-SEC-001/002).
+    клиент получил бы общий 500 (`_handle_database_error` ниже) вместо
+    409. Текст asyncpg несёт DETAIL с реальным значением поля
+    (NFR-SEC-001/002).
 
     Поэтому `str(exc)` не попадает НИКУДА — ни в ответ, ни в лог; только
     имя поля, если оно известно `unique_violations` (взято по имени
@@ -230,4 +253,68 @@ async def _handle_unexpected_integrity_error(request: Request, exc: IntegrityErr
     return JSONResponse(
         status_code=409,
         content={"detail": "Конфликт с уже существующими данными. Попробуйте ещё раз."},
+    )
+
+
+def _log_database_error(request: Request, exc: Exception, sqlstate: str | None, cause: str) -> None:
+    """Одна запись об ошибке базы: классы, SQLSTATE, метод, путь и стек вызовов. Текста исключения,
+    `orig`, `__cause__` и `__context__` в ней нет: драйвер называет там отвергнутый аргумент (ФИО,
+    e-mail, логин), пользователя и базу. Поэтому стек берётся `format_tb` (файл, строка, функция,
+    строка исходного кода), а не `exc_info`: тот печатает и тексты, и всю цепочку."""
+    logger.error(
+        "Database error (class=%s, driver_class=%s, sqlstate=%s, request=%s %s)\n%s",
+        type(exc).__name__,
+        cause,
+        sqlstate,
+        request.method,
+        request.url.path,
+        "".join(traceback.format_tb(exc.__traceback__)),
+    )
+
+
+def _database_unavailable() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Сервис временно недоступен. Повторите попытку позже."},
+    )
+
+
+@app.exception_handler(DatabaseUnavailableError)
+async def _handle_database_unavailable(
+    request: Request, exc: DatabaseUnavailableError
+) -> JSONResponse:
+    """Соединение с базой не установлено (`db/session._connect`): 503 (`plan.md` §4 v1.56, (4а))."""
+    _log_database_error(request, exc, exc.sqlstate, exc.error_class)
+    return _database_unavailable()
+
+
+@app.exception_handler(PoolTimeoutError)
+async def _handle_pool_timeout(request: Request, exc: PoolTimeoutError) -> JSONResponse:
+    """Свободного соединения в пуле не дождались: 503, как и у недоступной базы."""
+    _log_database_error(request, exc, None, type(exc).__name__)
+    return _database_unavailable()
+
+
+@app.exception_handler(SQLAlchemyError)
+async def _handle_database_error(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+    """Последний рубеж (`T-M1-66`, `plan.md` §4 v1.56, (4б)): ошибка базы, которую не
+    предотвратила проверка ввода. Без него исключение уходит в uvicorn, а тот пишет трассировку с
+    текстом драйвера; `hide_parameters` его не скрывает (`NFR-SEC-001/002/004`). `IntegrityError`,
+    тайм-аут пула и ошибку соединения берут свои обработчики выше.
+
+    ГРАНИЦЫ: закрыто исключение, которое вышло из обработки запроса САМО. Внутри
+    `StreamingResponse` (ответ уже начат) и внутри `TaskGroup` (выходит `ExceptionGroup`) - нет,
+    сегодня ни того, ни другого в `app/` нет. Не закрыты старт приложения, задачи Celery и другие
+    необработанные исключения: их uvicorn пишет с текстом."""
+    original = getattr(exc, "orig", None)
+    driver_error = getattr(original, "__cause__", None) or original
+    _log_database_error(
+        request, exc, getattr(original, "sqlstate", None), type(driver_error).__name__
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Внутренняя ошибка сервера. Повторите попытку позже или обратитесь к "
+            "администратору."
+        },
     )

@@ -5,9 +5,10 @@ from __future__ import annotations
 import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.modules.auth.password_policy import MAX_PASSWORD_LENGTH_CHARS
+from app.schemas.types import DbId, SafeSecret, SafeText
 
 WorkScheduleType = Literal["standard", "shift"]
 EmployeeAuthType = Literal["ldap", "local"]
@@ -56,18 +57,18 @@ class EmployeeCardFields(BaseModel):
     источник; `employee_service._CARD_FIELD_NAMES` берёт имена полей
     отсюда же, а не хранит собственный список)."""
 
-    full_name: str
-    personnel_number: str
-    department_id: int
-    position: str
+    full_name: SafeText
+    personnel_number: SafeText
+    department_id: DbId
+    position: SafeText
     hire_date: datetime.date
     # Пусто — только для вершины иерархии (FR-EMP-001 в редакции v1.7);
     # для всех остальных карточек обязателен и проверяется сервисом.
-    manager_id: int | None = None
-    email: str
+    manager_id: DbId | None = None
+    email: SafeText
     work_schedule_type: WorkScheduleType
     # Зарезервировано под A-3.1 — не заполняется в MVP.
-    leave_category: str | None = None
+    leave_category: SafeText | None = None
 
 
 class EmployeeCreate(EmployeeCardFields):
@@ -75,7 +76,7 @@ class EmployeeCreate(EmployeeCardFields):
     # SecretStr — маскирует repr()/str() (см. LdapTestRequest, PR #137);
     # обязателен при `auth_type = "local"`, запрещён при `"ldap"`.
     # max_length — PR #140 review, см. `LoginRequest.password`.
-    initial_password: SecretStr | None = Field(default=None, max_length=MAX_PASSWORD_LENGTH_CHARS)
+    initial_password: SafeSecret | None = Field(default=None, max_length=MAX_PASSWORD_LENGTH_CHARS)
 
     @model_validator(mode="after")
     def _validate_initial_password(self) -> EmployeeCreate:
@@ -133,7 +134,7 @@ class EmployeeUpdate(EmployeeCardFields):
     auth_type: EmployeeAuthType
     # SecretStr — см. `EmployeeCreate.initial_password`; принимается
     # только при переходе с `ldap` на `local` (проверяет сервис).
-    new_password: SecretStr | None = Field(default=None, max_length=MAX_PASSWORD_LENGTH_CHARS)
+    new_password: SafeSecret | None = Field(default=None, max_length=MAX_PASSWORD_LENGTH_CHARS)
 
     @model_validator(mode="after")
     def _validate_new_password(self) -> EmployeeUpdate:

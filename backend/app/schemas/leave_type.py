@@ -19,6 +19,7 @@ from app.models.leave_type import (
     LEAVE_TYPE_PAID_VALUES,
     LEAVE_TYPE_UNIT_VALUES,
 )
+from app.schemas.types import SafeText
 
 IsPaid = Literal[*LEAVE_TYPE_PAID_VALUES]
 Unit = Literal[*LEAVE_TYPE_UNIT_VALUES]
@@ -28,7 +29,7 @@ CountedNonWorkingDays = Literal[*LEAVE_TYPE_COUNTED_NON_WORKING_DAYS_VALUES]
 # Код - часть контракта (на него ссылаются заявки, тесты, фронтенд и `MAIN_LEAVE_TYPE_CODE`):
 # латиница, snake_case (миграция `0006`).
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$", max_length=64)]
-Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+Name = Annotated[SafeText, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 # `Numeric(7, 2)` в модели: пять цифр до запятой, две после; NULL - лимита нет.
 AnnualLimit = Annotated[Decimal, Field(ge=0, max_digits=7, decimal_places=2)] | None
 

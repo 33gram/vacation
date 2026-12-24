@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import datetime
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field
 
 from app.modules.auth.password_policy import MAX_PASSWORD_LENGTH_CHARS
+from app.schemas.types import SafeSecret, SafeText
 
 
 class LoginRequest(BaseModel):
-    login: str
+    login: SafeText
     # PR #140 review: без границы запрос с паролем размером в мегабайты
     # доходил бы до bcrypt-хэширования нетронутым. Значение — грубый
     # запас поверх точной границы в 72 БАЙТА (`password_policy.
@@ -20,7 +21,7 @@ class LoginRequest(BaseModel):
     # симметрично `PasswordChangeRequest` и схемам карточки сотрудника;
     # коммит 4b47556 объявил эту асимметрию закрытой, пропустив именно
     # это поле — самое массовое из всех (каждый `/api/auth/login*`).
-    password: SecretStr = Field(max_length=MAX_PASSWORD_LENGTH_CHARS)
+    password: SafeSecret = Field(max_length=MAX_PASSWORD_LENGTH_CHARS)
 
 
 class TokenResponse(BaseModel):
@@ -48,8 +49,8 @@ class PasswordChangeRequest(BaseModel):
     # `EmployeeUpdate.new_password` (T-M1-33, PR #140 review, п. 1
     # коммита 5): маскирует repr()/str(), чтобы случайный `logger.info
     # (payload)` не утёк пароль в лог целиком.
-    current_password: SecretStr = Field(max_length=MAX_PASSWORD_LENGTH_CHARS)
-    new_password: SecretStr = Field(max_length=MAX_PASSWORD_LENGTH_CHARS)
+    current_password: SafeSecret = Field(max_length=MAX_PASSWORD_LENGTH_CHARS)
+    new_password: SafeSecret = Field(max_length=MAX_PASSWORD_LENGTH_CHARS)
 
 
 class PasswordPolicyHintOut(BaseModel):

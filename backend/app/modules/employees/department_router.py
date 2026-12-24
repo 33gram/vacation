@@ -16,6 +16,7 @@ from app.modules.auth.rbac import get_current_account, require_roles
 from app.modules.employees import department_service
 from app.schemas.department import DepartmentCreate, DepartmentOut, DepartmentUpdate
 from app.schemas.errors import AUTH_RESPONSES, error_responses
+from app.schemas.types import DbId
 
 router = APIRouter(prefix="/api/departments", tags=["departments"], responses=AUTH_RESPONSES)
 
@@ -55,7 +56,7 @@ async def create_department(
     responses=error_responses(400, 404),
 )
 async def update_department(
-    department_id: int,
+    department_id: DbId,
     payload: DepartmentUpdate,
     session: AsyncSession = Depends(get_db_session),
     _: Account = Depends(_require_department_admin),

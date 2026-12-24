@@ -25,6 +25,7 @@ from app.modules.auth.rbac import get_current_account, require_roles
 from app.modules.leave_types import service
 from app.schemas.errors import AUTH_RESPONSES, error_responses
 from app.schemas.leave_type import LeaveTypeCreate, LeaveTypeOut, LeaveTypeUpdate
+from app.schemas.types import DbId
 
 router = APIRouter(prefix="/api/leave-types", tags=["leave-types"], responses=AUTH_RESPONSES)
 
@@ -65,7 +66,7 @@ async def create_leave_type(
     responses=error_responses(400, 404, 409),
 )
 async def update_leave_type(
-    leave_type_id: int,
+    leave_type_id: DbId,
     payload: LeaveTypeUpdate,
     session: AsyncSession = Depends(get_db_session),
     _: Account = Depends(_require_directory_admin),

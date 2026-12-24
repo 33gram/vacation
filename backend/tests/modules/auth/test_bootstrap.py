@@ -112,3 +112,17 @@ async def test_handles_login_collision_gracefully(db_session) -> None:
     await ensure_bootstrap_admin(db_session)  # не должно поднять исключение
 
     assert await count_active_system_admins(db_session) == 0
+
+
+async def test_a_bootstrap_login_the_database_does_not_accept_is_refused_without_its_value(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Байты не в UTF-8 в окружении процесса приходят суррогатами (`T-M1-66`, ревью PR #217).
+    broken = Settings(_env_file=None, bootstrap_admin_login="vydumannyi-admin\udcff")
+    monkeypatch.setattr("app.modules.auth.bootstrap.get_settings", lambda: broken)
+
+    with pytest.raises(RuntimeError, match="BOOTSTRAP_ADMIN_LOGIN") as excinfo:
+        await ensure_bootstrap_admin(db_session)
+
+    assert "vydumannyi" not in str(excinfo.value)
+    assert await count_active_system_admins(db_session) == 0

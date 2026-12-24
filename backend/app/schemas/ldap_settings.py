@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime
 
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict
 
 from app.core.ldap_client import DEFAULT_LDAP_PORT, DEFAULT_USER_MATCH_ATTRIBUTE
+from app.schemas.types import Port, SafeSecret, SafeText
 
 
 class LdapSettingsOut(BaseModel):
@@ -24,10 +25,10 @@ class LdapSettingsOut(BaseModel):
 
 
 class LdapSettingsIn(BaseModel):
-    server_url: str
-    port: int = DEFAULT_LDAP_PORT
-    base_dn: str
-    bind_dn: str
+    server_url: SafeText
+    port: Port = DEFAULT_LDAP_PORT
+    base_dn: SafeText
+    bind_dn: SafeText
     # None/отсутствует/пустая строка — сохранённый пароль не трогаем
     # (T-M1-16; пустая строка — явно, в upsert_ldap_settings, см. там).
     # SecretStr (T-M1-33) — это тело, где пароль служебной записи
@@ -42,8 +43,8 @@ class LdapSettingsIn(BaseModel):
     # кладёт в `input` ошибки ИСХОДНУЮ строку до обёртки; и не меняет
     # того, что пароля нет в LdapSettingsOut вовсе (то единственное, что
     # реально не даёт ему попасть в ответ PUT/GET).
-    bind_password: SecretStr | None = None
-    user_match_attribute: str = DEFAULT_USER_MATCH_ATTRIBUTE
+    bind_password: SafeSecret | None = None
+    user_match_attribute: SafeText = DEFAULT_USER_MATCH_ATTRIBUTE
     is_active: bool = False
 
 
@@ -58,10 +59,10 @@ class LdapTestRequest(BaseModel):
       параметры (недостающие берутся из сохранённой записи, как в PUT),
       результат нигде не сохраняется."""
 
-    server_url: str | None = None
-    port: int | None = None
-    base_dn: str | None = None
-    bind_dn: str | None = None
+    server_url: SafeText | None = None
+    port: Port | None = None
+    base_dn: SafeText | None = None
+    bind_dn: SafeText | None = None
     # SecretStr: в OpenAPI-схеме backend'а это writeOnly-строка, а не
     # обычная (TypeScript такого понятия не знает, openapi-typescript его
     # не переносит — в сгенерированном клиенте поле остаётся обычным
@@ -69,8 +70,8 @@ class LdapTestRequest(BaseModel):
     # тип клиента, а то, что его вообще нет в LdapSettingsOut; SecretStr
     # здесь лишь маскирует repr()/str(), если это когда-нибудь случайно
     # попадёт в лог.
-    bind_password: SecretStr | None = None
-    user_match_attribute: str | None = None
+    bind_password: SafeSecret | None = None
+    user_match_attribute: SafeText | None = None
 
 
 class LdapTestResponse(BaseModel):

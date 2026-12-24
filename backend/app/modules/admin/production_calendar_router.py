@@ -19,6 +19,7 @@ from app.schemas.production_calendar import (
     ProductionCalendarYearIn,
     ProductionCalendarYearOut,
 )
+from app.schemas.types import Year
 
 router = APIRouter(prefix="/api/admin", tags=["admin"], responses=AUTH_RESPONSES)
 
@@ -27,7 +28,7 @@ _require_calendar_admin = require_roles("hr_admin", "system_admin")
 
 @router.get("/production-calendar/{year}", response_model=ProductionCalendarYearOut)
 async def get_production_calendar(
-    year: int,
+    year: Year,
     session: AsyncSession = Depends(get_db_session),
     _: Account = Depends(_require_calendar_admin),
 ) -> ProductionCalendarYearOut:
@@ -43,7 +44,7 @@ async def get_production_calendar(
     responses=error_responses(400),
 )
 async def put_production_calendar(
-    year: int,
+    year: Year,
     payload: ProductionCalendarYearIn,
     session: AsyncSession = Depends(get_db_session),
     _: Account = Depends(_require_calendar_admin),

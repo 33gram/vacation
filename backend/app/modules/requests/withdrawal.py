@@ -117,9 +117,9 @@ async def lock_request(session: AsyncSession, request_id: int) -> LeaveRequest:
 
 
 def require_absence(request: LeaveRequest) -> None:
-    """Заявка на ОТМЕНУ отсутствием не является, даже согласованная (статус тот же `approved`,
-    `plan.md` §4 v1.51): отменять и переносить нечего. Согласованный перенос - отсутствие."""
-    if request.related_kind == RELATED_CANCELLATION:
+    """Отказ для заявки, которая не отсутствие (`LeaveRequest.is_absence`): отменять и переносить
+    нечего. Согласованный перенос - отсутствие."""
+    if not request.is_absence:
         raise LeaveRequestStateError(
             "Заявка на отмену - не отсутствие: её нельзя ни отменить, ни перенести"
         )

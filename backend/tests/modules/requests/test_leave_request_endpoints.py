@@ -35,7 +35,12 @@ from app.modules.requests import service
 from app.modules.requests.reservation import ReservationRuleMissingError
 from app.modules.requests.router import _FIELD_PREFIXES
 from app.modules.requests.transfer import TransferChainError
-from app.schemas.leave_request import LeaveRequestCreate, LeaveTransferCreate
+from app.schemas.leave_request import (
+    LeaveRequestApprove,
+    LeaveRequestCreate,
+    LeaveRequestReject,
+    LeaveTransferCreate,
+)
 from tests.modules.auth.factories import bearer_header, make_account, make_employee
 from tests.modules.requests.helpers import (
     Ctx,
@@ -369,6 +374,14 @@ def _document_of(item: dict) -> dict:
     return {field: item[field] for field in DOCUMENT}
 
 
+# Кому `/approve` и `/reject` отвечают заявкой: два шага руководителя, два шага HR.
+DECIDES = {
+    "manager": [200, 200, 403, 403],
+    "top": [200, 200, 403, 403],
+    "hr": [403, 403, 200, 200],
+}
+
+
 @pytest.mark.parametrize("who", ACTORS)
 async def test_who_sees_the_document_in_every_endpoint(db_session, api_client, world, who) -> None:
     ctx, headers = world.ctx, world.headers(who)
@@ -379,13 +392,39 @@ async def test_who_sees_the_document_in_every_endpoint(db_session, api_client, w
     }
     pending = await _leave(db_session, world, "sick", status="pending", **stored)
     study = await _leave(db_session, world, "study", **stored)
+    # на шаге руководителя и на шаге HR: согласовать и отклонить
+    decided = []
+    for role, addressee in [("manager", ctx.manager_id)] * 2 + [("hr_admin", None)] * 2:
+        request_id = await _leave(db_session, world, "sick", status="pending", **stored)
+        db_session.add(
+            ApprovalStep(
+                leave_request_id=request_id,
+                step_order=1,
+                approver_role=role,
+                approver_employee_id=addressee,
+                status="pending",
+                assigned_at=NOW,
+            )
+        )
+        decided.append(request_id)
+    await db_session.commit()
     body = await _body(db_session, ctx.employee_id, "sick", **DOCUMENT)
     responses = [
         await api_client.post(URL, json=body, headers=headers),
         await api_client.get(URL, params={"employee_id": ctx.employee_id}, headers=headers),
         await api_client.get(f"{URL}/{pending}", headers=headers),
         await api_client.post(f"{URL}/{pending}/cancel", headers=headers),
+        *[
+            await api_client.post(
+                f"{URL}/{request_id}/{action}",
+                json={"step_order": 1, "comment": "проверено"},
+                headers=headers,
+            )
+            for request_id, action in zip(decided, ("approve", "reject") * 2, strict=True)
+        ],
     ]
+    passed = [response.status_code for response in responses[4:]]
+    assert passed == DECIDES.get(who, [404 if who == "stranger" else 403] * 4)
     expected = DOCUMENT if who in SEES_NUMBER else HIDDEN
 
     shown = 0
@@ -449,6 +488,7 @@ async def test_the_answer_to_a_submission_is_the_stored_request(
         "end_date": "2027-03-14",
         "quantity": "14.00",
         "status": "pending",
+        "current_step": {"step_order": 1, "approver_role": "manager"},
         "basis": None,
         "worked_date": None,
         "trip_destination": "Казань",
@@ -547,9 +587,10 @@ async def test_submitting_for_a_missing_employee_is_404(db_session, api_client, 
 
 
 def test_every_field_of_a_refusal_has_a_prefix() -> None:
-    fields = LeaveRequestCreate.model_fields.keys() | LeaveTransferCreate.model_fields.keys()
-    # сотрудника называет 404/403, а подтверждение отказом ввода не бывает
-    fields -= {"employee_id", "confirm_balance_overrun", "confirm_deadline_overrun"}
+    schemas = (LeaveRequestCreate, LeaveTransferCreate, LeaveRequestApprove, LeaveRequestReject)
+    fields = {name for schema in schemas for name in schema.model_fields}
+    # сотрудника называет 404/403, номер шага - 409, а подтверждение отказом ввода не бывает
+    fields -= {"employee_id", "step_order", "confirm_balance_overrun", "confirm_deadline_overrun"}
     assert _FIELD_PREFIXES == {field: f"{field}: " for field in fields}
 
 

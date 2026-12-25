@@ -1,7 +1,8 @@
-"""Эндпоинты заявок (T-M3-21, `FR-REQ-001/003/004`; правила - `plan.md` §4 v1.53).
+"""Эндпоинты заявок (T-M3-21, `FR-REQ-001/003/004`; T-M3-22, `FR-APPR-001`; правила - `plan.md` §4
+v1.53 и v1.59).
 
-Правила живут в сервисах (`service.py`, `withdrawal.py`, `transfer.py`), сборка ответа - в
-`reading.py`. Здесь: `commit`, перевод отказа в код ответа и его текст.
+Правила живут в сервисах (`service.py`, `withdrawal.py`, `transfer.py`, `decision.py`), сборка
+ответа - в `reading.py`. Здесь: `commit`, перевод отказа в код ответа и его текст.
 
 ОТКАЗЫ разбираются по ТИПУ исключения: ошибка ввода - 400 с префиксами полей; состояние записанных
 данных, настройки маршрута и календаря - 409; предупреждения (превышение остатка, выход переноса за
@@ -9,8 +10,10 @@
 `ReservationRuleMissingError` НЕ перехватываются: это повреждённые данные или ошибка программы.
 
 404: на `/{id}`, `/cancel` и `/transfer` «не найдена» и «нет доступа» неразличимы (`_NOT_FOUND`),
-иначе чужие `id` перебирались бы по разнице ответов. Подача и список по `employee_id` отвечают
-404 и 403 раздельно, как карточка сотрудника: существование `id` сотрудника там и так различимо.
+иначе чужие `id` перебирались бы по разнице ответов. `/approve` и `/reject` отвечают тем же 404,
+пока заявка человеку не видна; видна, но права на текущий шаг нет - 403. Подача и список по
+`employee_id` отвечают 404 и 403 раздельно, как карточка сотрудника: существование `id` сотрудника
+там и так различимо.
 
 ОТКАЗ НИЧЕГО НЕ ЗАПИСЫВАЕТ: `commit` стоит после успешного вызова сервиса, а сессия, закрытая без
 него, откатывается (в том числе ленивое начисление, сделанное проверкой остатка).
@@ -38,6 +41,7 @@ from app.modules.calendar.day_count import (
     ProductionCalendarNotLoadedError,
 )
 from app.modules.employees import employee_service
+from app.modules.requests.decision import approve_leave_request, reject_leave_request
 from app.modules.requests.reading import find_visible_request, read_request, read_requests
 from app.modules.requests.service import (
     BalanceOverrunNotConfirmedError,
@@ -56,8 +60,10 @@ from app.modules.requests.withdrawal import cancel_leave_request
 from app.schemas.errors import AUTH_RESPONSES, error_responses
 from app.schemas.leave_request import (
     BalanceOverrunWarning,
+    LeaveRequestApprove,
     LeaveRequestCreate,
     LeaveRequestOut,
+    LeaveRequestReject,
     LeaveSubmitConflict,
     LeaveTransferConflict,
     LeaveTransferCreate,
@@ -89,6 +95,7 @@ _FIELD_PREFIXES = {
     "document_number": "document_number: ",
     "document_date_from": "document_date_from: ",
     "document_date_to": "document_date_to: ",
+    "comment": "comment: ",
 }
 
 _ROUTE_ERRORS = (ApprovalRouteNotFoundError, ApprovalRouteInvalidError, ApprovalRouteAmbiguousError)
@@ -252,3 +259,70 @@ async def transfer_leave_request(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, _input_detail(exc)) from exc
     await session.commit()
     return await read_request(session, account, created.request.id)
+
+
+@router.post(
+    "/{request_id}/approve",
+    response_model=LeaveRequestOut,
+    responses=error_responses(400, 404, 409),
+    description=(
+        "Согласовать текущий шаг. Закрыт последний - заявка согласована; у связанной (перенос, "
+        "отмена) исходная заменяется в той же транзакции."
+    ),
+)
+async def approve_leave_request_endpoint(
+    request_id: DbId,
+    payload: LeaveRequestApprove,
+    session: AsyncSession = Depends(get_db_session),
+    account: Account = Depends(get_current_account),
+) -> LeaveRequestOut:
+    try:
+        decided = await approve_leave_request(
+            session,
+            request_id,
+            actor=account,
+            step_order=payload.step_order,
+            comment=payload.comment,
+        )
+    except LeaveRequestNotFoundError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, _NOT_FOUND) from exc
+    except LeaveRequestPermissionError as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    except _CONFLICTS as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, _conflict_detail(exc)) from exc
+    except LeaveRequestError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, _input_detail(exc)) from exc
+    await session.commit()
+    return await read_request(session, account, decided.id)
+
+
+@router.post(
+    "/{request_id}/reject",
+    response_model=LeaveRequestOut,
+    responses=error_responses(400, 404, 409),
+    description="Отклонить заявку на текущем шаге; остальные шаги не выполняются.",
+)
+async def reject_leave_request_endpoint(
+    request_id: DbId,
+    payload: LeaveRequestReject,
+    session: AsyncSession = Depends(get_db_session),
+    account: Account = Depends(get_current_account),
+) -> LeaveRequestOut:
+    try:
+        decided = await reject_leave_request(
+            session,
+            request_id,
+            actor=account,
+            step_order=payload.step_order,
+            comment=payload.comment,
+        )
+    except LeaveRequestNotFoundError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, _NOT_FOUND) from exc
+    except LeaveRequestPermissionError as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    except _CONFLICTS as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, _conflict_detail(exc)) from exc
+    except LeaveRequestError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, _input_detail(exc)) from exc
+    await session.commit()
+    return await read_request(session, account, decided.id)

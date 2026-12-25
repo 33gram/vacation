@@ -412,6 +412,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/leave-requests/{request_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve Leave Request Endpoint
+         * @description Согласовать текущий шаг. Закрыт последний - заявка согласована; у связанной (перенос, отмена) исходная заменяется в той же транзакции.
+         */
+        post: operations["approve_leave_request_endpoint_api_leave_requests__request_id__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/leave-requests/{request_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reject Leave Request Endpoint
+         * @description Отклонить заявку на текущем шаге; остальные шаги не выполняются.
+         */
+        post: operations["reject_leave_request_endpoint_api_leave_requests__request_id__reject_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/leave-types": {
         parameters: {
             query?: never;
@@ -657,6 +697,16 @@ export interface components {
             values: {
                 [key: string]: string;
             };
+        };
+        /** CurrentStep */
+        CurrentStep: {
+            /** Step Order */
+            step_order: number;
+            /**
+             * Approver Role
+             * @enum {string}
+             */
+            approver_role: "manager" | "hr_admin";
         };
         /** DepartmentCreate */
         DepartmentCreate: {
@@ -1000,6 +1050,16 @@ export interface components {
             /** Detail */
             detail: string;
         };
+        /** LeaveRequestApprove */
+        LeaveRequestApprove: {
+            /** Step Order */
+            step_order: number;
+            /**
+             * Comment
+             * @description До 1000 знаков.
+             */
+            comment?: string | null;
+        };
         /** LeaveRequestCreate */
         LeaveRequestCreate: {
             /** Employee Id */
@@ -1037,8 +1097,8 @@ export interface components {
         };
         /**
          * LeaveRequestOut
-         * @description Заявка в ответе; собирает её только `requests/reading.read_requests`. Шагов согласования нет:
-         *     их форму решает `T-M3-20`.
+         * @description Заявка в ответе; собирает её только `requests/reading.read_requests`. Из шагов согласования
+         *     отдаётся только текущий: форму истории решает `T-M3-20`.
          */
         LeaveRequestOut: {
             /** Id */
@@ -1073,6 +1133,8 @@ export interface components {
              * @enum {string}
              */
             status: "pending" | "approved" | "rejected" | "cancelled" | "superseded";
+            /** @description Шаг, который ждёт решения; null, если заявка не на согласовании. */
+            current_step: components["schemas"]["CurrentStep"] | null;
             /** Basis */
             basis: ("overtime_compensation" | "weekend_holiday_work" | "shift_compensation" | "personal") | null;
             /** Worked Date */
@@ -1118,6 +1180,16 @@ export interface components {
             withdrawn_by_name: string | null;
             /** Withdrawn At */
             withdrawn_at: string | null;
+        };
+        /** LeaveRequestReject */
+        LeaveRequestReject: {
+            /** Step Order */
+            step_order: number;
+            /**
+             * Comment
+             * @description Причина отклонения: не пустая, до 1000 знаков.
+             */
+            comment: string;
         };
         /**
          * LeaveSubmitConflict
@@ -2898,6 +2970,166 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LeaveTransferConflict"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_leave_request_endpoint_api_leave_requests__request_id__approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LeaveRequestApprove"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LeaveRequestOut"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reject_leave_request_endpoint_api_leave_requests__request_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LeaveRequestReject"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LeaveRequestOut"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
                 };
             };
             /** @description Validation Error */

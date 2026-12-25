@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 
 from app.models.account import Account
 from app.models.approval_step import STEP_APPROVED, ApprovalStep
+from app.models.employee import Employee
 from app.models.leave_balance_entry import LeaveBalanceEntry
 from app.models.leave_request import LeaveRequest
 from app.modules.approvals.routing import ApprovalRouteNotFoundError
@@ -28,7 +29,8 @@ from app.modules.requests.service import LeaveRequestError, create_leave_request
 from app.modules.requests.withdrawal import (
     LeaveRequestPermissionError,
     SupersedeError,
-    can_withdraw_or_cancel,
+    can_cancel_or_transfer,
+    cancel_leave_request,
     create_cancellation_request,
     supersede_original_request,
     withdraw_leave_request,
@@ -115,7 +117,7 @@ async def _snapshot(session) -> tuple[int, int, int, list[tuple]]:
     return requests, steps, journal, state
 
 
-# --- право: сотрудник, чьё отсутствие, и HR; руководитель нет (п. 51) -------------------------
+# --- право: сотрудник, чьё отсутствие, и HR (п. 51); руководитель - только свою (`FR-REQ-003/4`)
 
 
 async def test_the_employee_withdraws_the_request_that_hr_submitted_for_them(db_session) -> None:
@@ -182,15 +184,11 @@ async def test_another_employee_does_not_withdraw(db_session) -> None:
         )
 
 
-async def test_the_author_who_is_not_the_employee_and_not_hr_has_no_right(db_session) -> None:
-    # `created_by_account_id` право не определяет: автор-сотрудник чужой заявки не отзывает.
-    ctx = await make_ctx(db_session)
-    kind = await make_kind(db_session)
-    manager = await _manager_account(db_session, ctx)
+async def _submitted_by(session, ctx: Ctx, kind, actor: Account) -> LeaveRequest:
     # руководитель задним числом не подаёт (`requirements.md` §13 п. 58) - дата вперёд
     start = seeded_business_today() + datetime.timedelta(days=30)
     created = await create_leave_request(
-        db_session,
+        session,
         LeaveRequestCreate(
             employee_id=ctx.employee_id,
             leave_type_id=kind.id,
@@ -198,21 +196,47 @@ async def test_the_author_who_is_not_the_employee_and_not_hr_has_no_right(db_ses
             end_date=start + datetime.timedelta(days=6),
             confirm_balance_overrun=True,
         ),
-        actor=manager,
+        actor=actor,
     )
-    assert created.request.created_by_account_id == manager.id
-
-    with pytest.raises(LeaveRequestPermissionError):
-        await withdraw_leave_request(db_session, created.request.id, actor=manager)
+    return created.request
 
 
-def test_the_predicate_is_pure_and_needs_no_session() -> None:
+async def test_fr_req_003_4_the_manager_withdraws_the_request_they_submitted(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    manager = await _manager_account(db_session, ctx)
+    request = await _submitted_by(db_session, ctx, await make_kind(db_session), manager)
+
+    withdrawn = await withdraw_leave_request(db_session, request.id, actor=manager, now=NOW)
+
+    assert (withdrawn.status, withdrawn.withdrawn_by_account_id) == ("cancelled", manager.id)
+
+
+async def test_fr_req_003_4_the_manager_does_not_withdraw_after_the_employee_has_left(
+    db_session,
+) -> None:
+    ctx, elsewhere = await make_ctx(db_session), await make_ctx(db_session)
+    manager = await _manager_account(db_session, ctx)
+    request = await _submitted_by(db_session, ctx, await make_kind(db_session), manager)
+    (await db_session.get_one(Employee, ctx.employee_id)).manager_id = elsewhere.manager_id
+    await db_session.flush()
+    before = await _snapshot(db_session)
+
+    # прежний уже не вправе, новый эту заявку не подавал
+    for actor in (manager, await _manager_account(db_session, elsewhere)):
+        for action in (withdraw_leave_request, cancel_leave_request):
+            with pytest.raises(LeaveRequestPermissionError):
+                await action(db_session, request.id, actor=actor)
+
+    assert await _snapshot(db_session) == before
+
+
+def test_the_right_to_cancel_does_not_come_from_the_authorship() -> None:
     request = LeaveRequest(employee_id=7, created_by_account_id=99)
-    assert can_withdraw_or_cancel(Account(role="employee", employee_id=7), request)
-    assert can_withdraw_or_cancel(Account(role="hr_admin", employee_id=None), request)
-    assert not can_withdraw_or_cancel(Account(role="employee", employee_id=8), request)
-    assert not can_withdraw_or_cancel(Account(role="employee", employee_id=None), request)
-    assert not can_withdraw_or_cancel(Account(role="system_admin", employee_id=None), request)
+    assert can_cancel_or_transfer(Account(role="employee", employee_id=7), request)
+    assert can_cancel_or_transfer(Account(role="hr_admin", employee_id=None), request)
+    assert not can_cancel_or_transfer(Account(id=99, role="employee", employee_id=8), request)
+    assert not can_cancel_or_transfer(Account(role="employee", employee_id=None), request)
+    assert not can_cancel_or_transfer(Account(role="system_admin", employee_id=None), request)
 
 
 # --- отзыв: статус, шаги, резерв -------------------------------------------------------------

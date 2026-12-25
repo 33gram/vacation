@@ -58,7 +58,7 @@ from app.modules.requests.service import (
     refuse_overlap,
 )
 from app.modules.requests.withdrawal import (
-    can_withdraw_or_cancel,
+    can_cancel_or_transfer,
     lock_request,
     refuse_open_related,
     require_absence,
@@ -99,7 +99,7 @@ async def create_transfer_request(
     now: datetime.datetime | None = None,
 ) -> CreatedLeaveRequest:
     original = await lock_request(session, original_id)
-    if not can_withdraw_or_cancel(actor, original):
+    if not can_cancel_or_transfer(actor, original):
         raise LeaveRequestPermissionError(
             "Инициировать перенос вправе сотрудник, чьё это отсутствие, и HR-администратор"
         )

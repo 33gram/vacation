@@ -133,7 +133,7 @@ class LeaveRequestStateError(LeaveRequestError):
 
 class LeaveRequestPermissionError(Exception):
     """Действие не вправе выполнять эта учётная запись. Подача отвечает 403; отзыв, отмена и
-    перенос (п. 51) - 404, одинаково с «Заявка не найдена»."""
+    перенос (п. 51, 66) - 404, одинаково с «Заявка не найдена»."""
 
 
 def format_quantity(quantity: Decimal) -> str:

@@ -1,5 +1,5 @@
-"""Схемы заявок: вход подачи (T-M3-05, `FR-REQ-001`) и переноса (T-M3-08, `FR-REQ-004`), ответ и
-тела предупреждений (T-M3-21, `plan.md` §4 v1.53).
+"""Схемы заявок: вход подачи (T-M3-05, `FR-REQ-001`), переноса (T-M3-08, `FR-REQ-004`) и решения по
+шагу (T-M3-22, `FR-APPR-001`), ответ и тела предупреждений (T-M3-21, `plan.md` §4 v1.53).
 
 `extra="forbid"`: поле, которого схема не знает, - отказ, а не молчаливое игнорирование. Связанные
 заявки (`related_*`) здесь НЕ принимаются: перенос, продление и отмена - отдельные операции
@@ -12,21 +12,25 @@ from __future__ import annotations
 
 import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.models.approval_route import APPROVER_ROLES
 from app.models.leave_request import (
     LEAVE_REQUEST_BASES,
     LEAVE_REQUEST_RELATED_KINDS,
     LEAVE_REQUEST_STATUSES,
 )
 from app.schemas.leave_type import Unit
-from app.schemas.types import DbId
+from app.schemas.types import DB_ID_MAX, DbId
 
 Basis = Literal[*LEAVE_REQUEST_BASES]
 Status = Literal[*LEAVE_REQUEST_STATUSES]
 RelatedKind = Literal[*LEAVE_REQUEST_RELATED_KINDS]
+ApproverRole = Literal[*APPROVER_ROLES]
+# Номер шага, который человек видел (`current_step` заявки): не совпал с текущим - 409.
+StepOrder = Annotated[int, Field(ge=1, le=DB_ID_MAX)]
 
 
 class LeaveRequestCreate(BaseModel):
@@ -66,9 +70,28 @@ class LeaveTransferCreate(BaseModel):
     confirm_deadline_overrun: bool = False
 
 
+class LeaveRequestApprove(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step_order: StepOrder
+    comment: str | None = Field(default=None, description="До 1000 знаков.")
+
+
+class LeaveRequestReject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step_order: StepOrder
+    comment: str = Field(description="Причина отклонения: не пустая, до 1000 знаков.")
+
+
+class CurrentStep(BaseModel):
+    step_order: int
+    approver_role: ApproverRole
+
+
 class LeaveRequestOut(BaseModel):
-    """Заявка в ответе; собирает её только `requests/reading.read_requests`. Шагов согласования нет:
-    их форму решает `T-M3-20`."""
+    """Заявка в ответе; собирает её только `requests/reading.read_requests`. Из шагов согласования
+    отдаётся только текущий: форму истории решает `T-M3-20`."""
 
     id: int
     employee_id: int
@@ -80,6 +103,9 @@ class LeaveRequestOut(BaseModel):
     end_date: datetime.date
     quantity: Decimal
     status: Status
+    current_step: CurrentStep | None = Field(
+        description="Шаг, который ждёт решения; null, если заявка не на согласовании."
+    )
     basis: Basis | None
     worked_date: datetime.date | None
     trip_destination: str | None

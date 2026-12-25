@@ -66,6 +66,7 @@ export const FIELD_ERROR_PREFIXES = [
   "document_number",
   "document_date_from",
   "document_date_to",
+  "comment",
   "route",
 ] as const;
 

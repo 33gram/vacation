@@ -35,7 +35,12 @@ from app.modules.requests import service
 from app.modules.requests.reservation import ReservationRuleMissingError
 from app.modules.requests.router import _FIELD_PREFIXES
 from app.modules.requests.transfer import TransferChainError
-from app.schemas.leave_request import LeaveRequestCreate, LeaveTransferCreate
+from app.schemas.leave_request import (
+    LeaveRequestApprove,
+    LeaveRequestCreate,
+    LeaveRequestReject,
+    LeaveTransferCreate,
+)
 from tests.modules.auth.factories import bearer_header, make_account, make_employee
 from tests.modules.requests.helpers import (
     Ctx,
@@ -449,6 +454,7 @@ async def test_the_answer_to_a_submission_is_the_stored_request(
         "end_date": "2027-03-14",
         "quantity": "14.00",
         "status": "pending",
+        "current_step": {"step_order": 1, "approver_role": "manager"},
         "basis": None,
         "worked_date": None,
         "trip_destination": "Казань",
@@ -547,9 +553,10 @@ async def test_submitting_for_a_missing_employee_is_404(db_session, api_client, 
 
 
 def test_every_field_of_a_refusal_has_a_prefix() -> None:
-    fields = LeaveRequestCreate.model_fields.keys() | LeaveTransferCreate.model_fields.keys()
-    # сотрудника называет 404/403, а подтверждение отказом ввода не бывает
-    fields -= {"employee_id", "confirm_balance_overrun", "confirm_deadline_overrun"}
+    schemas = (LeaveRequestCreate, LeaveTransferCreate, LeaveRequestApprove, LeaveRequestReject)
+    fields = {name for schema in schemas for name in schema.model_fields}
+    # сотрудника называет 404/403, номер шага - 409, а подтверждение отказом ввода не бывает
+    fields -= {"employee_id", "step_order", "confirm_balance_overrun", "confirm_deadline_overrun"}
     assert _FIELD_PREFIXES == {field: f"{field}: " for field in fields}
 
 

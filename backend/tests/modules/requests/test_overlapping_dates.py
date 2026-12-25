@@ -62,7 +62,7 @@ def _today(monkeypatch) -> None:
 async def _existing(
     session, ctx: Ctx, code: str = "unpaid", *, start=START, end=END, status="approved", **extra
 ) -> LeaveRequest:
-    """Заявка строкой в базе: статусы, которые пишет `T-M3-22`, сервисом пока не получить."""
+    """Заявка строкой в базе: статус задаётся прямо, без шагов согласования."""
     if status == "cancelled":
         extra |= {"withdrawn_by_account_id": ctx.hr_account_id, "withdrawn_at": NOW}
     request = LeaveRequest(

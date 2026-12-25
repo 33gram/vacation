@@ -220,6 +220,13 @@ TABLE = {
     "addressee dismissed, nobody above": {
         **STRANGERS, "top": 404, "hr": 200, "hr2": 200,
     },
+    # п. 71: запись адресата отключена или её нет - то же, что увольнение
+    "addressee off": {**STRANGERS, "top": 200},
+    "addressee off, moved": {"colleague": 404, "top": 404, "new_boss": 200, "new_top": 200},
+    "addressee off, nobody above": {**STRANGERS, "top": 404, "hr": 200, "hr2": 200},
+    "addressee without an account, nobody above": {
+        **STRANGERS, "top": 404, "hr": 200, "hr2": 200,
+    },
 }
 
 
@@ -236,8 +243,13 @@ async def _prepare(world: World, case: str) -> tuple[int, int]:
         await world.account("hr2", role="accountant")
     if case.endswith("moved") or case == "addressee dismissed":
         await world.move("new_boss")
-    if case.startswith("addressee"):
+    if case.startswith("addressee dismissed"):
         await world.fire("boss")
+    elif case.startswith("addressee off"):
+        await world.account("boss", is_active=False)
+    elif case.startswith("addressee without"):
+        await world.session.delete(await world.session.get_one(Account, world.accounts["boss"]))
+        await world.session.commit()
     if case.endswith("nobody above"):
         await world.move(None)
     return request_id, step
@@ -250,10 +262,13 @@ async def test_fr_appr_001_4_and_002_2_the_table_of_rights(world, case, who) -> 
     заявку: `GET` отвечает 404 тогда и только тогда, когда действие отвечает 404."""
     request_id, step = await _prepare(world, case)
     expected = TABLE[case].get(who, 403)
-    dismissed = case.startswith("addressee") and who == "boss"
+    # адресату, который не действует, отвечает вход: запись есть - 403, записи нет - 401
+    outside = case.startswith("addressee") and who == "boss"
+    if outside and "without" in case:
+        expected = 401
 
     seen = await world.view(request_id, who)
-    assert seen.status_code == (403 if dismissed else 404 if expected == 404 else 200)
+    assert seen.status_code == (expected if outside or expected == 404 else 200)
 
     if expected == 200:
         assert (await world.act("approve", request_id, who, step)).status_code == 200
@@ -264,8 +279,20 @@ async def test_fr_appr_001_4_and_002_2_the_table_of_rights(world, case, who) -> 
             assert detail == "Заявка не найдена"
         elif who == "employee":
             assert detail == "Решение по заявке на своё отсутствие принимает другой"
-        elif not dismissed:
+        elif not outside:
             assert detail.startswith("Недостаточно прав, чтобы закрыть текущий шаг («")
+
+
+async def test_fr_appr_001_4_the_right_returns_to_the_addressee_with_the_account(world) -> None:
+    request_id = await world.new()
+    await world.move("new_boss")
+    await world.account("boss", is_active=False)
+    assert (await world.view(request_id, "new_boss")).status_code == 200
+
+    await world.account("boss", is_active=True)
+
+    await world.refused(403, "approve", request_id, "new_boss")
+    assert (await world.act("approve", request_id, "boss")).status_code == 200
 
 
 async def test_a_missing_request_is_the_same_404(world) -> None:

@@ -63,6 +63,9 @@ class World:
         self.cards[name].employment_status = "terminated"
         self.accounts[name].is_active = False
 
+    def switch(self, name: str, on: bool) -> None:
+        self.accounts[name].is_active = on
+
     def move(self, name: str, manager: str | None) -> None:
         self.cards[name].manager_id = None if manager is None else self.cards[manager].id
 
@@ -122,6 +125,30 @@ async def test_fr_appr_001_4_the_step_of_a_dismissed_addressee_passes_to_the_new
     world.fire("boss")
 
     assert await world.who() == {"new_boss", "new_top"}
+
+
+@pytest.mark.parametrize("how", ["account is off", "card is dismissed", "no account"])
+async def test_fr_appr_001_4_an_addressee_who_does_not_act_gives_the_step_away(world, how) -> None:
+    """П. 71: отключённая запись или её отсутствие - то же, что увольнение; каждый признак сам."""
+    world.move("employee", "new_boss")
+    if how == "account is off":
+        world.switch("boss", False)
+    elif how == "card is dismissed":
+        world.cards["boss"].employment_status = "terminated"
+    else:
+        await world.session.delete(world.accounts.pop("boss"))
+
+    assert await world.who() == {"new_boss", "new_top"}
+
+
+async def test_fr_appr_001_4_the_right_returns_when_the_account_is_on_again(world) -> None:
+    world.move("employee", None)
+    world.switch("boss", False)
+    assert await world.who() == {"hr"}
+
+    world.switch("boss", True)
+
+    assert await world.who() == {"boss", "middle", "top"}
 
 
 async def test_fr_appr_001_4_without_a_transfer_those_above_the_dismissed_close_it(world) -> None:

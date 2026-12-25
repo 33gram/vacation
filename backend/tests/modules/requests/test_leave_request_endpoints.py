@@ -374,6 +374,14 @@ def _document_of(item: dict) -> dict:
     return {field: item[field] for field in DOCUMENT}
 
 
+# Кому `/approve` и `/reject` отвечают заявкой: два шага руководителя, два шага HR.
+DECIDES = {
+    "manager": [200, 200, 403, 403],
+    "top": [200, 200, 403, 403],
+    "hr": [403, 403, 200, 200],
+}
+
+
 @pytest.mark.parametrize("who", ACTORS)
 async def test_who_sees_the_document_in_every_endpoint(db_session, api_client, world, who) -> None:
     ctx, headers = world.ctx, world.headers(who)
@@ -384,13 +392,39 @@ async def test_who_sees_the_document_in_every_endpoint(db_session, api_client, w
     }
     pending = await _leave(db_session, world, "sick", status="pending", **stored)
     study = await _leave(db_session, world, "study", **stored)
+    # на шаге руководителя и на шаге HR: согласовать и отклонить
+    decided = []
+    for role, addressee in [("manager", ctx.manager_id)] * 2 + [("hr_admin", None)] * 2:
+        request_id = await _leave(db_session, world, "sick", status="pending", **stored)
+        db_session.add(
+            ApprovalStep(
+                leave_request_id=request_id,
+                step_order=1,
+                approver_role=role,
+                approver_employee_id=addressee,
+                status="pending",
+                assigned_at=NOW,
+            )
+        )
+        decided.append(request_id)
+    await db_session.commit()
     body = await _body(db_session, ctx.employee_id, "sick", **DOCUMENT)
     responses = [
         await api_client.post(URL, json=body, headers=headers),
         await api_client.get(URL, params={"employee_id": ctx.employee_id}, headers=headers),
         await api_client.get(f"{URL}/{pending}", headers=headers),
         await api_client.post(f"{URL}/{pending}/cancel", headers=headers),
+        *[
+            await api_client.post(
+                f"{URL}/{request_id}/{action}",
+                json={"step_order": 1, "comment": "проверено"},
+                headers=headers,
+            )
+            for request_id, action in zip(decided, ("approve", "reject") * 2, strict=True)
+        ],
     ]
+    passed = [response.status_code for response in responses[4:]]
+    assert passed == DECIDES.get(who, [404 if who == "stranger" else 403] * 4)
     expected = DOCUMENT if who in SEES_NUMBER else HIDDEN
 
     shown = 0

@@ -1,26 +1,29 @@
 """Согласование и отклонение заявки (T-M3-22, `FR-APPR-001`, `FR-APPR-002`, `FR-APPR-005`; правила -
-`plan.md` §4 v1.59, «Согласование и отклонение»; `requirements.md` раздел 13 п. 67-70).
+`plan.md` §4 v1.60, «Согласование и отклонение»; `requirements.md` раздел 13 п. 67-72).
 
 Действие относится к ТЕКУЩЕМУ шагу, номер которого прислал человек: заявка, ушедшая на следующий
 шаг, даёт отказ, а не второе согласование. Кто вправе закрыть шаг - `approvals/step_right.py`.
 
 ЗАМКИ: «заявка -> исходная -> сотрудник» (`plan.md` §4, «Пересечение дат», (5)). Каждый писатель
 шагов держит замок заявки, поэтому шаги отдельно не блокируются. Право проверяется после первого
-замка (человек без права дальше не идёт) и ещё раз после замка сотрудника: если адресат уволен,
-оно зависит от нынешнего руководителя сотрудника. ГРАНИЦА: строки руководителей и учётных записей
-не блокируются - увольнение или перевод согласующего, закоммиченные после второй проверки,
-действие не остановят.
+замка (человек без права дальше не идёт) и ещё раз после замка сотрудника: если адресат не
+действует, оно зависит от нынешнего руководителя сотрудника. ГРАНИЦА: строки руководителей и
+учётных записей не блокируются - увольнение или перевод согласующего, закоммиченные после второй
+проверки, действие не остановят.
 
 ПЕРЕХОД заявки в `approved` - одно место в `approve_leave_request`. Там же, в этой транзакции и под
 этими замками, `T-M3-34` пишет списание `usage` (и возврат дней исходной), а `T-M3-09` перед ним
 отказывает без обязательных реквизитов документа. ГРАНИЦА до `T-M3-34`: дни не списываются, а
 резерв держится только за `pending`, поэтому согласованная заявка остатка не уменьшает.
 
-Транзакция и `commit` - на вызывающем; все отказы идут до записи.
+Транзакция и `commit` - на вызывающем. Отказы сервиса (`LeaveRequestError`) идут до записи.
+`SupersedeError` - ошибка программы или данных, а не отказ - возникает ПОСЛЕ `flush` шага и статуса:
+записанное откатывается вместе с транзакцией вызывающего.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 
 from sqlalchemy import select
@@ -69,6 +72,16 @@ class CurrentStepMissingError(RuntimeError):
     пишутся вместе с заявкой, последний закрывается вместе с её статусом): отказ громкий."""
 
 
+@dataclasses.dataclass(frozen=True)
+class _OpenStep:
+    """Шаг, который можно закрыть: строки под замками, право и номер шага проверены."""
+
+    request: LeaveRequest
+    step: ApprovalStep
+    original: LeaveRequest | None
+    employee: Employee
+
+
 async def approve_leave_request(
     session: AsyncSession,
     request_id: int,
@@ -81,14 +94,14 @@ async def approve_leave_request(
     """Закрывает текущий шаг. Не последний - следующий становится текущим; последний - заявка
     согласована, а исходная связанной замещена. П. 69 и 70 проверяются на КАЖДОМ шаге."""
     comment = _clean_comment(comment) or None
-    request, step, original, employee = await _open_step(session, request_id, actor, step_order)
-    _refuse_after_termination(request, employee)
+    opened = await _open_step(session, request_id, actor, step_order)
+    request, original = opened.request, opened.original
+    _refuse_after_termination(request, opened.employee)
     if request.related_kind == RELATED_TRANSFER:
         assert original is not None
         await _refuse_late_transfer(session, request, original)
 
-    moment = now or utcnow()
-    _close(step, STEP_APPROVED, actor, comment, moment)
+    moment = _close(opened.step, STEP_APPROVED, actor, comment, now)
     await session.flush()
     following = await _current_step(session, request.id)
     if following is not None:
@@ -116,11 +129,11 @@ async def reject_leave_request(
     reason = _clean_comment(comment)
     if not reason:
         raise LeaveRequestError("Укажите причину отклонения", field="comment")
-    request, step, _, _ = await _open_step(session, request_id, actor, step_order)
-    _close(step, STEP_REJECTED, actor, reason, now or utcnow())
-    request.status = REJECTED
+    opened = await _open_step(session, request_id, actor, step_order)
+    _close(opened.step, STEP_REJECTED, actor, reason, now)
+    opened.request.status = REJECTED
     await session.flush()
-    return request
+    return opened.request
 
 
 def _clean_comment(comment: str | None) -> str | None:
@@ -135,8 +148,7 @@ def _clean_comment(comment: str | None) -> str | None:
 
 async def _open_step(
     session: AsyncSession, request_id: int, actor: Account, step_order: int
-) -> tuple[LeaveRequest, ApprovalStep, LeaveRequest | None, Employee]:
-    """Заявка, её текущий шаг, исходная и сотрудник - под замками; право и номер шага проверены."""
+) -> _OpenStep:
     request = await lock_request(session, request_id)
     if not await can_view_request(session, actor, request):
         raise LeaveRequestNotFoundError("Заявка не найдена")
@@ -160,7 +172,7 @@ async def _open_step(
     employee = await lock_employee(session, request.employee_id)
     assert employee is not None  # на строку ссылается заявка
     await _require_right(session, actor, request, step)
-    return request, step, original, employee
+    return _OpenStep(request, step, original, employee)
 
 
 async def _current_step(session: AsyncSession, request_id: int) -> ApprovalStep | None:
@@ -221,10 +233,15 @@ def _close(
     status: str,
     actor: Account,
     comment: str | None,
-    moment: datetime.datetime,
-) -> None:
-    assert step.status == STEP_PENDING
+    now: datetime.datetime | None,
+) -> datetime.datetime:
+    """Закрывает шаг и возвращает момент действия. Он не раньше, чем шаг стал текущим, даже если
+    часы сервера шагнули назад: иначе запись отклонила бы
+    `ck_approval_steps_assigned_before_acted`."""
+    assert step.status == STEP_PENDING and step.assigned_at is not None
+    moment = max(now or utcnow(), step.assigned_at)
     step.status = status
     step.acted_at = moment
     step.acted_by_account_id = actor.id  # кто действовал, а не адресат (`FR-APPR-005`)
     step.comment = comment
+    return moment

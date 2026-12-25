@@ -13,10 +13,10 @@ import datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.models.account import Account
-from app.models.approval_step import ApprovalStep
+from app.models.approval_step import STEP_PENDING, ApprovalStep
 from app.models.employee import Employee
 from app.models.leave_request import LeaveRequest
 from app.models.leave_type import LeaveType
@@ -62,6 +62,11 @@ class World:
     def fire(self, name: str) -> None:
         self.cards[name].employment_status = "terminated"
         self.accounts[name].is_active = False
+
+    async def limit_the_time(self) -> None:
+        """Бесконечный обход цикла - ошибка теста через 3 секунды, а не зависший набор."""
+        await self.session.flush()
+        await self.session.execute(text("SET LOCAL statement_timeout = '3s'"))
 
     def switch(self, name: str, on: bool) -> None:
         self.accounts[name].is_active = on
@@ -157,7 +162,9 @@ async def test_fr_appr_001_4_without_a_transfer_those_above_the_dismissed_close_
     assert await world.who() - {"boss"} == {"middle", "top"}
 
 
-@pytest.mark.parametrize("how", ["no manager", "all dismissed", "accounts are off"])
+@pytest.mark.parametrize(
+    "how", ["no manager", "all dismissed", "cards are dismissed", "accounts are off"]
+)
 async def test_fr_appr_001_4_hr_closes_it_when_nobody_above_is_active(world, how) -> None:
     world.fire("boss")
     if how == "no manager":
@@ -167,6 +174,8 @@ async def test_fr_appr_001_4_hr_closes_it_when_nobody_above_is_active(world, how
         for name in ("new_boss", "new_top"):
             if how == "all dismissed":
                 world.fire(name)
+            elif how == "cards are dismissed":  # а записи остались включёнными
+                world.cards[name].employment_status = "terminated"
             else:
                 world.accounts[name].is_active = False
 
@@ -282,6 +291,9 @@ async def test_the_same_condition_selects_a_list(world) -> None:
             .join(LeaveRequest, LeaveRequest.id == ApprovalStep.leave_request_id)
             .where(
                 ApprovalStep.id == current_step_id(),
+                # отбор по столбцам частичного индекса - ради скорости (`T-M3-27`)
+                ApprovalStep.status == STEP_PENDING,
+                ApprovalStep.assigned_at.is_not(None),
                 LeaveRequest.id == world.request.id,
                 await closable_by(world.session, world.accounts[name]),
             )
@@ -289,11 +301,31 @@ async def test_the_same_condition_selects_a_list(world) -> None:
         assert list(found) == [world.steps[0].id] * expected, name
 
 
-async def test_a_cycle_in_the_chain_does_not_hang(world) -> None:
+@pytest.mark.parametrize("active", [True, False])
+async def test_a_cycle_in_the_chain_does_not_hang(world, active) -> None:
+    """`new_boss` и `new_top` подчинены друг другу. Обход начинается от действующих, поэтому цикл он
+    проходит, только если в нём есть действующий."""
     world.move("employee", "new_boss")
     world.move("new_top", "new_boss")
     world.fire("boss")
-    for name in ("new_boss", "new_top"):
-        world.fire(name)
+    world.fire("new_boss")
+    if not active:
+        world.fire("new_top")
+    await world.limit_the_time()
 
-    assert "hr" in await world.who()
+    who = await world.who()
+
+    if active:
+        assert who - {"new_boss"} == {"new_top"}
+    else:  # уволенных не пускает вход (`enforce_access`)
+        assert who - {"new_boss", "new_top"} == {"hr"}
+
+
+async def test_known_boundary_in_a_cycle_the_employee_is_above_themselves(world) -> None:
+    """Единственный действующий в цикле - сам сотрудник: решать ему нельзя, а к HR шаг не переходит.
+    Сервис циклов не пропускает (`update_employee`, импорт), здесь он записан прямо."""
+    world.move("boss", "employee")
+    world.fire("boss")
+    await world.limit_the_time()
+
+    assert await world.who() - {"boss"} == set()

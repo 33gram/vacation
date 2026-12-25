@@ -1,5 +1,5 @@
 """Согласование и отклонение заявок через HTTP (T-M3-22, `FR-APPR-001`, `FR-APPR-002`,
-`FR-APPR-005`; `plan.md` §4 v1.59, `requirements.md` §13 п. 67-70).
+`FR-APPR-005`; `plan.md` §4 v1.60, `requirements.md` §13 п. 67-72).
 
     top -> boss -> employee, colleague;   new_top -> new_boss
 
@@ -23,6 +23,7 @@ from app.models.employee import Employee
 from app.models.leave_balance_entry import LeaveBalanceEntry
 from app.models.leave_request import LeaveRequest
 from app.modules.business_rules import business_day
+from app.modules.requests import decision
 from app.modules.requests.decision import CurrentStepMissingError, approve_leave_request
 from app.modules.requests.withdrawal import SupersedeError
 from tests.modules.auth.factories import bearer_header, make_account, make_employee
@@ -392,6 +393,23 @@ async def test_a_rejection_closes_the_request_and_leaves_the_other_steps(world, 
     ] == untouched
 
 
+@pytest.mark.parametrize("action", ["approve", "reject"])
+async def test_the_clock_that_stepped_back_does_not_stop_the_decision(
+    world, monkeypatch, action
+) -> None:
+    request_id = await world.new()
+    first, _ = await world.steps(request_id)
+    earlier = first.assigned_at - datetime.timedelta(minutes=5)
+    monkeypatch.setattr(decision, "utcnow", lambda: earlier)
+
+    assert (await world.act(action, request_id, "boss")).status_code == 200
+    await world.session.rollback()
+
+    first, second = await world.steps(request_id)
+    assert first.acted_at == first.assigned_at == earlier + datetime.timedelta(minutes=5)
+    assert second.assigned_at == (first.acted_at if action == "approve" else None)
+
+
 async def test_a_double_click_does_not_close_the_next_step(world) -> None:
     """Руководитель с ролью HR вправе закрыть оба шага - но двумя действиями."""
     await world.account("boss", role="hr_admin")
@@ -675,3 +693,13 @@ async def test_known_boundary_an_approved_request_does_not_reduce_the_balance(wo
     [block] = [b for b in response.json()["balances"] if b["leave_type_id"] == kind.id]
     assert (float(block["reserved_by_requests"]), float(block["total_balance"])) == (0, 14)
     assert (await world.submit(target="ctx", code=kind.code, start=END + DAY)).status_code == 201
+
+
+async def test_known_boundary_a_sick_leave_is_approved_without_the_document_number(world) -> None:
+    """До `T-M3-09`: вид требует документ, а финальное согласование его не проверяет."""
+    assert (await kind_by_code(world.session, "sick")).requires_document
+    request_id = await world.new(code="sick")
+
+    decided = await world.approve(request_id, "boss", "hr")
+
+    assert (decided["status"], decided["has_document"]) == ("approved", False)

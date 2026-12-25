@@ -273,19 +273,6 @@ async def test_a_transfer_does_not_move_a_leave_before_the_hire_date(db_session)
 # --- поля отказов ---------------------------------------------------------------------------------
 
 
-async def test_a_period_longer_than_the_column_holds_is_a_refusal_not_a_database_error(
-    db_session,
-) -> None:
-    ctx = await make_ctx(db_session)
-    hr = await _hr(db_session, ctx)
-    longest = TODAY + 99_998 * DAY  # 99 999 дней - последнее, что вмещает Numeric(7,2)
-    await _refused(
-        db_session, ctx, hr, end_date=longest + DAY, fields=["end_date"], match="слишком длинный"
-    )
-    created = await _submit(db_session, ctx, hr, end_date=longest)
-    assert created.request.quantity == Decimal(99_999)
-
-
 @pytest.mark.parametrize(
     ("code", "extra", "fields"),
     [

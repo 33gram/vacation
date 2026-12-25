@@ -588,9 +588,9 @@ async def test_a_lone_surrogate_is_400_and_the_value_is_nowhere(
 async def test_a_database_failure_does_not_put_the_parameters_into_the_log(
     db_session, api_client, world, monkeypatch, caplog
 ) -> None:
-    # Отказ базы на `INSERT` устроен снятием предела количества: `numeric field overflow`.
+    # Отказ базы на `INSERT` устроен снятием предела длины: `numeric field overflow`.
     # Отвечает и пишет в журнал общий обработчик `DBAPIError` (`T-M1-66`).
-    monkeypatch.setattr(service, "QUANTITY_LIMIT", 10**9)
+    monkeypatch.setattr(service, "MAX_PERIOD_DAYS", 10**9)
     body = await _body(db_session, world.ctx.employee_id, "sick", days=100_001, **DOCUMENT)
     with caplog.at_level(logging.INFO):
         response = await api_client.post(URL, json=body, headers=world.headers("hr"))

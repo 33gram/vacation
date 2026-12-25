@@ -62,15 +62,18 @@ TIME_OFF_HOURS_CODE = "time_off_hours"
 TIME_OFF_CODES = ("time_off", TIME_OFF_HOURS_CODE)  # отгул: основание обязательно (`FR-DAYOFF-001`)
 BUSINESS_TRIP_CODE = "business_trip"  # командировка: место и цель обязательны (`FR-DAYOFF-002`)
 SICK_CODE = "sick"  # больничный: задним числом подаёт не только HR (`requirements.md` §13 п. 58)
+MATERNITY_CODE = "maternity_childcare"  # отпуск по беременности, родам и уходу за ребёнком
+
+# Предел длины заявки от начала до конца включительно, в календарных днях, для видов в днях и в
+# часах (`FR-REQ-001/7`, `requirements.md` §13 п. 65). Он же не даёт количеству переполнить
+# столбец `quantity`: дней не больше предела, часов - не больше 24 на каждый день периода.
+MAX_PERIOD_DAYS = 366
+MAX_MATERNITY_PERIOD_DAYS = 1461
 
 # Состояния, в которых заявка занимает даты, и как их называет отказ о пересечении.
 _OCCUPYING = {PENDING: "на согласовании", APPROVED: "согласована"}
 
 HR_ADMIN_ROLE = "hr_admin"
-
-# Сколько вмещает столбец `quantity`: больше - ошибка базы, а не отказ (`plan.md` §4 v1.53).
-_QUANTITY_TYPE = LeaveRequest.__table__.c.quantity.type
-QUANTITY_LIMIT = 10 ** (_QUANTITY_TYPE.precision - _QUANTITY_TYPE.scale)
 
 # Невидимые символы по краям строки (`plan.md` §4 v1.46): пробельные по Юникоду (`Zs`, `Zl`, `Zp`),
 # форматирующие (`Cf`: нулевой ширины, мягкий перенос, метка порядка байтов, соединители) и
@@ -381,6 +384,20 @@ def _missing(value: str | None) -> str:
     return "значение пустое" if value == "" else "нужно указать"
 
 
+def _period_limit(leave_type: LeaveType) -> int:
+    return MAX_MATERNITY_PERIOD_DAYS if leave_type.code == MATERNITY_CODE else MAX_PERIOD_DAYS
+
+
+def _too_long(
+    leave_type: LeaveType, start_date: datetime.date, end_date: datetime.date
+) -> str | None:
+    """Текст отказа, если период длиннее предела; иначе `None`."""
+    days, limit = (end_date - start_date).days + 1, _period_limit(leave_type)
+    if days <= limit:
+        return None
+    return f"Период слишком длинный ({days} календарных дней): предел для заявки - {limit}"
+
+
 def check_period(
     problems: InputProblems,
     leave_type: LeaveType,
@@ -399,6 +416,8 @@ def check_period(
     ordered = end_date is not None and end_date >= start_date
     if end_date is not None and not ordered:
         problems.add("end_date", "Дата окончания раньше даты начала")
+    if ordered and (too_long := _too_long(leave_type, start_date, end_date)):
+        problems.add("end_date", too_long)
     if leave_type.unit == "hours":
         if end_date is None:
             problems.add(
@@ -435,6 +454,12 @@ def check_period(
             "Укажите либо дату окончания, либо количество дней, но не оба: два источника "
             "расходились бы",
         )
+    elif quantity > _period_limit(leave_type):
+        problems.add(
+            "quantity",
+            f"Слишком много дней: предел для заявки - {_period_limit(leave_type)} календарных "
+            "дней от начала до конца",
+        )
 
 
 async def period_and_quantity(
@@ -457,16 +482,15 @@ async def period_and_quantity(
             found = await find_end_date(session, start_date, days, rule)
         except DateOutOfRangeError as error:
             raise LeaveRequestError(str(error), field="quantity") from error
+        # В количество входят не все дни периода: он бывает длиннее введённого числа.
+        if too_long := _too_long(leave_type, start_date, found):
+            raise LeaveRequestError(too_long, field="quantity")
         return found, Decimal(days)
     assert end_date is not None
     days = await count_leave_days(session, start_date, end_date, rule)
     if days <= 0:
         raise LeaveRequestError(
             "В период не входит ни одного дня, который считается отсутствием", field="end_date"
-        )
-    if days >= QUANTITY_LIMIT:
-        raise LeaveRequestError(
-            f"Период слишком длинный ({days} дней): проверьте дату окончания", field="end_date"
         )
     return end_date, Decimal(days)
 

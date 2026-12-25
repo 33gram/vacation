@@ -176,10 +176,10 @@ async def test_a_kind_without_the_balance_flag_is_not_checked_at_all(db_session)
     ctx = await make_ctx(db_session)
     kind = await make_kind(db_session, tracked=False)
 
-    created = await _submit(db_session, ctx, kind, days=400)
+    created = await _submit(db_session, ctx, kind, days=300)
 
     assert created.request.balance_overrun_confirmed is False
-    assert created.request.quantity == Decimal(400)
+    assert created.request.quantity == Decimal(300)
 
 
 async def test_the_overrun_does_not_block_any_kind_it_asks_for_the_confirmation(db_session) -> None:

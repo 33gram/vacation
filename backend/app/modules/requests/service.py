@@ -1,5 +1,5 @@
 """Сервис создания заявки на отсутствие (T-M3-05, `FR-REQ-001`; правила - `plan.md` §4 v1.44, права
-и дата начала - v1.53, `T-M3-21`).
+и дата начала - v1.53, `T-M3-21`; пересечение дат - v1.57, `T-M3-42`).
 
 Что делает: проверяет сотрудника, право подающего (`can_submit_for`), вид и дату начала, считает
 количество (`calendar/day_count.py`) или берёт введённое для часового вида, проверяет остаток С
@@ -9,8 +9,10 @@
 отказ маршрута не оставляет ни заявки, ни шагов, даже если вызывающий потом сделает `commit`.
 
 Транзакция и `commit` - на вызывающем (эндпоинт `T-M3-21`): проверка остатка ПИШЕТ в журнал
-(ленивое начисление `accrue_before_read`, `T-M2-19`) и берёт замок строки сотрудника, поэтому две
-одновременные подачи одного сотрудника сериализуются до `commit` первой.
+(ленивое начисление `accrue_before_read`, `T-M2-19`). Строка сотрудника берётся под замок для ВСЕХ
+видов сразу после проверки права (`lock_employee`): две одновременные подачи одного сотрудника
+сериализуются до `commit` первой, и вторая видит её заявку. ПОРЯДОК ЗАХВАТА: «заявка ->
+сотрудник» (`plan.md` §4 v1.57, «Пересечение дат», (5)); подача строк заявок не блокирует.
 
 Отказы различаются ТИПОМ, а не текстом: «не найден», «нет права», «мешает состояние» и ошибка
 ввода; ошибка ввода называет поля (`LeaveRequestError.problems`), а префикс и код ответа ставит
@@ -32,6 +34,7 @@ import unicodedata
 from collections.abc import Sequence
 from decimal import Decimal
 
+from sqlalchemy import ColumnElement, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.text_safety import forbidden_character
@@ -39,11 +42,11 @@ from app.core.time_utils import utcnow
 from app.models.account import Account
 from app.models.approval_step import ApprovalStep
 from app.models.employee import Employee
-from app.models.leave_request import COMPENSATION_BASES, PENDING, LeaveRequest
+from app.models.leave_request import APPROVED, COMPENSATION_BASES, PENDING, LeaveRequest
 from app.models.leave_type import LeaveType
 from app.modules.approvals.routing import create_approval_steps
 from app.modules.auth.rbac import is_in_management_chain
-from app.modules.balances.service import accrue_before_read, get_total_balance
+from app.modules.balances.service import accrue_before_read, get_total_balance, lock_employee
 from app.modules.business_rules.business_day import business_today, business_zone
 from app.modules.calendar.day_count import (
     DateOutOfRangeError,
@@ -55,15 +58,22 @@ from app.schemas.leave_request import LeaveRequestCreate
 
 # Коды видов, у которых сервис требует поля (`CHECK` базы кода вида не видит). Код вида - часть
 # контракта (миграции `0006`, `0013`).
-TIME_OFF_CODES = ("time_off", "time_off_hours")  # отгул: основание обязательно (`FR-DAYOFF-001`)
+TIME_OFF_HOURS_CODE = "time_off_hours"
+TIME_OFF_CODES = ("time_off", TIME_OFF_HOURS_CODE)  # отгул: основание обязательно (`FR-DAYOFF-001`)
 BUSINESS_TRIP_CODE = "business_trip"  # командировка: место и цель обязательны (`FR-DAYOFF-002`)
 SICK_CODE = "sick"  # больничный: задним числом подаёт не только HR (`requirements.md` §13 п. 58)
+MATERNITY_CODE = "maternity_childcare"  # отпуск по беременности, родам и уходу за ребёнком
+
+# Предел длины заявки от начала до конца включительно, в календарных днях, для видов в днях и в
+# часах (`FR-REQ-001/7`, `requirements.md` §13 п. 65). Он же не даёт количеству переполнить
+# столбец `quantity`: дней не больше предела, часов - не больше 24 на каждый день периода.
+MAX_PERIOD_DAYS = 366
+MAX_MATERNITY_PERIOD_DAYS = 1461
+
+# Состояния, в которых заявка занимает даты, и как их называет отказ о пересечении.
+_OCCUPYING = {PENDING: "на согласовании", APPROVED: "согласована"}
 
 HR_ADMIN_ROLE = "hr_admin"
-
-# Сколько вмещает столбец `quantity`: больше - ошибка базы, а не отказ (`plan.md` §4 v1.53).
-_QUANTITY_TYPE = LeaveRequest.__table__.c.quantity.type
-QUANTITY_LIMIT = 10 ** (_QUANTITY_TYPE.precision - _QUANTITY_TYPE.scale)
 
 # Невидимые символы по краям строки (`plan.md` §4 v1.46): пробельные по Юникоду (`Zs`, `Zl`, `Zp`),
 # форматирующие (`Cf`: нулевой ширины, мягкий перенос, метка порядка байтов, соединители) и
@@ -123,7 +133,7 @@ class LeaveRequestStateError(LeaveRequestError):
 
 class LeaveRequestPermissionError(Exception):
     """Действие не вправе выполнять эта учётная запись. Подача отвечает 403; отзыв, отмена и
-    перенос (п. 51) - 404, одинаково с «Заявка не найдена»."""
+    перенос (п. 51, 66) - 404, одинаково с «Заявка не найдена»."""
 
 
 def format_quantity(quantity: Decimal) -> str:
@@ -189,6 +199,14 @@ async def can_submit_for(session: AsyncSession, actor: Account, employee_id: int
     return await is_in_management_chain(session, actor.employee_id, employee_id)
 
 
+async def _require_right_to_submit(session: AsyncSession, actor: Account, employee_id: int) -> None:
+    if not await can_submit_for(session, actor, employee_id):
+        raise LeaveRequestPermissionError(
+            "Подать заявку можно за себя, руководителю - за свою команду, HR-администратору - за "
+            "любого сотрудника"
+        )
+
+
 async def create_leave_request(
     session: AsyncSession,
     payload: LeaveRequestCreate,
@@ -199,11 +217,13 @@ async def create_leave_request(
     employee = await session.get(Employee, payload.employee_id)
     if employee is None:
         raise LeaveRequestNotFoundError("Сотрудник не найден")
-    if not await can_submit_for(session, actor, employee.id):
-        raise LeaveRequestPermissionError(
-            "Подать заявку можно за себя, руководителю - за свою команду, HR-администратору - за "
-            "любого сотрудника"
-        )
+    await _require_right_to_submit(session, actor, employee.id)
+    # Под замком и перечитана: увольнение и дата приёма, закоммиченные за время ожидания, действуют.
+    employee = await lock_employee(session, employee.id)
+    if employee is None:
+        raise LeaveRequestNotFoundError("Сотрудник не найден")
+    # И право: за время ожидания сотрудника могли перевести в другую команду (ревью PR #218, П1).
+    await _require_right_to_submit(session, actor, employee.id)
     if employee.employment_status == "terminated":
         # `FR-EMP-004/1`: подача новых заявок от имени уволенного блокируется.
         raise LeaveRequestStateError("Сотрудник уволен: подача новых заявок от его имени закрыта")
@@ -233,6 +253,14 @@ async def create_leave_request(
         start_date=payload.start_date,
         end_date=payload.end_date,
         quantity=payload.quantity,
+    )
+    # До остатка: иначе человек подтвердил бы превышение и лишь потом узнал о пересечении.
+    await refuse_overlap(
+        session,
+        employee_id=employee.id,
+        leave_type=leave_type,
+        start_date=payload.start_date,
+        end_date=end_date,
     )
     overrun = await _check_balance(session, employee, leave_type, quantity, payload)
 
@@ -362,6 +390,20 @@ def _missing(value: str | None) -> str:
     return "значение пустое" if value == "" else "нужно указать"
 
 
+def _period_limit(leave_type: LeaveType) -> int:
+    return MAX_MATERNITY_PERIOD_DAYS if leave_type.code == MATERNITY_CODE else MAX_PERIOD_DAYS
+
+
+def _too_long(
+    leave_type: LeaveType, start_date: datetime.date, end_date: datetime.date
+) -> str | None:
+    """Текст отказа, если период длиннее предела; иначе `None`."""
+    days, limit = (end_date - start_date).days + 1, _period_limit(leave_type)
+    if days <= limit:
+        return None
+    return f"Период слишком длинный ({days} календарных дней): предел для заявки - {limit}"
+
+
 def check_period(
     problems: InputProblems,
     leave_type: LeaveType,
@@ -380,6 +422,8 @@ def check_period(
     ordered = end_date is not None and end_date >= start_date
     if end_date is not None and not ordered:
         problems.add("end_date", "Дата окончания раньше даты начала")
+    if ordered and (too_long := _too_long(leave_type, start_date, end_date)):
+        problems.add("end_date", too_long)
     if leave_type.unit == "hours":
         if end_date is None:
             problems.add(
@@ -416,6 +460,12 @@ def check_period(
             "Укажите либо дату окончания, либо количество дней, но не оба: два источника "
             "расходились бы",
         )
+    elif quantity > _period_limit(leave_type):
+        problems.add(
+            "quantity",
+            f"Слишком много дней: предел для заявки - {_period_limit(leave_type)} календарных "
+            "дней от начала до конца",
+        )
 
 
 async def period_and_quantity(
@@ -438,6 +488,9 @@ async def period_and_quantity(
             found = await find_end_date(session, start_date, days, rule)
         except DateOutOfRangeError as error:
             raise LeaveRequestError(str(error), field="quantity") from error
+        # В количество входят не все дни периода: он бывает длиннее введённого числа.
+        if too_long := _too_long(leave_type, start_date, found):
+            raise LeaveRequestError(too_long, field="quantity")
         return found, Decimal(days)
     assert end_date is not None
     days = await count_leave_days(session, start_date, end_date, rule)
@@ -445,11 +498,63 @@ async def period_and_quantity(
         raise LeaveRequestError(
             "В период не входит ни одного дня, который считается отсутствием", field="end_date"
         )
-    if days >= QUANTITY_LIMIT:
-        raise LeaveRequestError(
-            f"Период слишком длинный ({days} дней): проверьте дату окончания", field="end_date"
-        )
     return end_date, Decimal(days)
+
+
+def _blocks(new_code: str) -> ColumnElement[bool]:
+    """Какие виды существующих заявок мешают новой (таблица - `plan.md` §4 v1.57)."""
+    if new_code == SICK_CODE:
+        return LeaveType.code == SICK_CODE
+    if new_code == TIME_OFF_HOURS_CODE:
+        return LeaveType.code != TIME_OFF_HOURS_CODE
+    return true()
+
+
+async def refuse_overlap(
+    session: AsyncSession,
+    *,
+    employee_id: int,
+    leave_type: LeaveType,
+    start_date: datetime.date,
+    end_date: datetime.date,
+    original_id: int | None = None,
+) -> None:
+    """Отказ, если период занят другой заявкой сотрудника (`FR-REQ-001/6`); общая с переносом, его
+    исходная - `original_id`. Обе границы периода включительны. Вызывающий держит замок строки
+    сотрудника (`lock_employee`), иначе две одновременные подачи не увидели бы друг друга."""
+    query = (
+        select(
+            LeaveType.name,
+            LeaveRequest.start_date,
+            LeaveRequest.end_date,
+            LeaveRequest.status,
+            func.count().over(),
+        )
+        .join(LeaveType, LeaveType.id == LeaveRequest.leave_type_id)
+        .where(
+            LeaveRequest.employee_id == employee_id,
+            LeaveRequest.is_absence,
+            LeaveRequest.status.in_(_OCCUPYING),
+            LeaveRequest.start_date <= end_date,
+            LeaveRequest.end_date >= start_date,
+            _blocks(leave_type.code),
+        )
+        .order_by(LeaveRequest.start_date, LeaveRequest.id)
+        .limit(1)
+    )
+    if original_id is not None:
+        query = query.where(LeaveRequest.id != original_id)
+    found = (await session.execute(query)).one_or_none()
+    if found is None:
+        return
+    name, start, end, status, count = found
+    more = f" (мешает ещё заявок: {count - 1})" if count > 1 else ""
+    # Что делать, сказано одинаково для любого состояния: мешающих может быть несколько, разных.
+    raise LeaveRequestStateError(
+        f"Даты заняты другой заявкой сотрудника: «{name}», {start:%d.%m.%Y} - {end:%d.%m.%Y}, "
+        f"{_OCCUPYING[status]}{more}. Выберите другие даты. Чтобы занять эти, мешающую заявку "
+        "нужно отозвать, а согласованную - отменить: даты освободятся, когда отмену согласуют"
+    )
 
 
 async def _check_balance(

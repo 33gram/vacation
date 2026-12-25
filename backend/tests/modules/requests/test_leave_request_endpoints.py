@@ -189,9 +189,9 @@ async def test_the_table_of_rights(db_session, api_client, world, who) -> None:
     approved = await _leave(db_session, world)
 
     if on_self is not None:
-        body = await _body(db_session, own_card)
+        body = await _body(db_session, own_card, start=D(2027, 7, 1))
         assert (await api_client.post(URL, json=body, headers=headers)).status_code == on_self
-    body = await _body(db_session, ctx.employee_id)
+    body = await _body(db_session, ctx.employee_id, start=D(2027, 9, 1))
     got = {
         "submit": await api_client.post(URL, json=body, headers=headers),
         "list": await api_client.get(
@@ -211,6 +211,74 @@ async def test_the_table_of_rights(db_session, api_client, world, who) -> None:
         "transfer": transfer,
         "cancel": cancel,
     }
+
+
+# Заявка, которую учётная запись подала САМА (`FR-REQ-003/4`, п. 51 и 66): отзыв и отмена через
+# `/cancel`, третье - перенос.
+OWN_RIGHTS = {
+    #         отзыв, отмена, перенос
+    "employee": (200, 200, 201),
+    "manager": (200, 404, 404),
+    "top": (200, 404, 404),
+    "stranger": (404, 404, 404),  # автор, но не из команды (сотрудника перевели)
+    "hr": (200, 200, 201),
+    "accountant": (404, 404, 404),
+    "sysadmin": (404, 404, 404),
+    "cardless": (404, 404, 404),
+}
+
+
+@pytest.mark.parametrize("who", ACTORS)
+async def test_fr_req_003_4_the_author_withdraws_but_does_not_cancel_or_transfer(
+    db_session, api_client, world, who
+) -> None:
+    author, headers = {"created_by_account_id": world.actors[who].id}, world.headers(who)
+    pending = await _leave(db_session, world, status="pending", **author)
+    approved = await _leave(db_session, world, **author)
+
+    another = await _leave(db_session, world, **author)
+
+    got = [await api_client.post(f"{URL}/{n}/cancel", headers=headers) for n in (pending, approved)]
+    got.append(
+        await api_client.post(f"{URL}/{another}/transfer", json=TRANSFER, headers=headers)
+    )
+
+    assert tuple(response.status_code for response in got) == OWN_RIGHTS[who]
+    for response in got:
+        if response.status_code == 404:
+            assert response.json() == {"detail": "Заявка не найдена"}
+
+
+@pytest.mark.parametrize("author", ["employee", "hr", "top"])
+async def test_fr_req_003_4_the_manager_does_not_withdraw_the_request_of_another_author(
+    db_session, api_client, world, author
+) -> None:
+    pending = await _leave(
+        db_session, world, status="pending", created_by_account_id=world.actors[author].id
+    )
+    response = api_client.post(f"{URL}/{pending}/cancel", headers=world.headers("manager"))
+    assert await _refused(db_session, response, 404) == "Заявка не найдена"
+
+
+async def test_the_withdrawal_by_the_manager_is_signed_with_their_name(
+    db_session, api_client, world
+) -> None:
+    body = await _body(db_session, world.ctx.employee_id)
+    created = await api_client.post(URL, json=body, headers=world.headers("top"))
+    url = f"{URL}/{created.json()['id']}"
+
+    withdrawn = await api_client.post(f"{url}/cancel", headers=world.headers("top"))
+    await db_session.rollback()
+    listed = await api_client.get(
+        URL, params={"employee_id": world.ctx.employee_id}, headers=world.headers("employee")
+    )
+
+    assert (withdrawn.status_code, withdrawn.json()["status"]) == (200, "cancelled")
+    assert withdrawn.json()["withdrawn_by_name"] == "Вышестоящий"
+    assert listed.json() == [withdrawn.json()]
+    # повторное нажатие: заявка уже закрыта, права на неё у автора больше нет
+    again = await api_client.post(f"{url}/cancel", headers=world.headers("top"))
+    assert (again.status_code, again.json()) == (404, {"detail": "Заявка не найдена"})
 
 
 async def test_an_employee_does_not_submit_for_the_manager_or_a_stranger(
@@ -588,9 +656,9 @@ async def test_a_lone_surrogate_is_400_and_the_value_is_nowhere(
 async def test_a_database_failure_does_not_put_the_parameters_into_the_log(
     db_session, api_client, world, monkeypatch, caplog
 ) -> None:
-    # Отказ базы на `INSERT` устроен снятием предела количества: `numeric field overflow`.
+    # Отказ базы на `INSERT` устроен снятием предела длины: `numeric field overflow`.
     # Отвечает и пишет в журнал общий обработчик `DBAPIError` (`T-M1-66`).
-    monkeypatch.setattr(service, "QUANTITY_LIMIT", 10**9)
+    monkeypatch.setattr(service, "MAX_PERIOD_DAYS", 10**9)
     body = await _body(db_session, world.ctx.employee_id, "sick", days=100_001, **DOCUMENT)
     with caplog.at_level(logging.INFO):
         response = await api_client.post(URL, json=body, headers=world.headers("hr"))
@@ -835,7 +903,7 @@ async def test_a_broken_route_is_409_for_the_person_and_the_details_are_in_the_l
     expected = (
         "route: Маршрут согласования для этой заявки не настроен: обратитесь к администратору"
     )
-    body = await _body(db_session, world.ctx.employee_id)
+    body = await _body(db_session, world.ctx.employee_id, start=D(2027, 9, 1))
     calls = (
         lambda: api_client.post(URL, json=body, headers=headers),
         lambda: api_client.post(f"{URL}/{approved}/cancel", headers=headers),
@@ -902,6 +970,8 @@ async def test_damaged_data_is_not_turned_into_a_refusal(db_session, api_client,
         related_request_id=first,
         related_kind="extension",
     )
-    body = await _body(db_session, world.ctx.employee_id, "annual_paid")
+    body = await _body(
+        db_session, world.ctx.employee_id, "annual_paid", start=D(2027, 9, 1)
+    )
     with pytest.raises(ReservationRuleMissingError):
         await api_client.post(URL, json=body, headers=headers)

@@ -554,7 +554,7 @@ async def has_termination_closeout(session: AsyncSession, employee_id: int) -> b
     )
 
 
-async def _lock_employee(session: AsyncSession, employee_id: int) -> Employee | None:
+async def lock_employee(session: AsyncSession, employee_id: int) -> Employee | None:
     """Строка сотрудника ПОД ЗАМКОМ и ПЕРЕЧИТАННАЯ (`T-M2-11`, замечание ревью).
 
     `session.get(..., with_for_update=True)` для уже загруженного объекта (слой API
@@ -565,7 +565,11 @@ async def _lock_employee(session: AsyncSession, employee_id: int) -> Employee | 
     возвращает `None`, если строки нет (`refresh` в этом случае бросил бы
     исключение). Перед этим `flush`: `populate_existing` затёр бы несохранённые
     правки объекта, а пересчёт при смене даты приёма приходит с ещё не
-    сброшенной в БД новой датой. Единственный замок модуля; порядка замков нет."""
+    сброшенной в БД новой датой.
+
+    Единственный замок модуля. Зовут его и подача, и перенос заявки (`T-M3-42`): порядок захвата
+    строк - «заявка -> сотрудник» (`plan.md` §4, «Пересечение дат», (5)), поэтому, держа этот
+    замок, строк `leave_requests` не блокируют."""
     await session.flush()
     return await session.get(
         Employee, employee_id, with_for_update=True, populate_existing=True
@@ -696,7 +700,7 @@ async def accrue_leave(
     if attribution is not None and not attribution.reason_prefix.strip():
         raise BalanceEntryError("Для начисления по пересчёту нужна причина.")
     await _require_main_leave_type(session, leave_type_id)
-    employee = await _lock_employee(session, employee_id)
+    employee = await lock_employee(session, employee_id)
     if employee is None:
         raise BalanceEntryError("Сотрудник не найден.")
     rules = await get_ints(session, ANNUAL_LEAVE_DAYS, MONTH_ROUNDING_THRESHOLD_DAYS)
@@ -821,7 +825,7 @@ async def accrue_all_working_years(
     тот же единственный, что в `accrue_leave`. `write=False` (`T-M2-33`) пробрасывается туда же:
     `accrued` называет, сколько БЫЛО БЫ записано по каждому году, журнал не меняется."""
     await _require_main_leave_type(session, leave_type_id)
-    employee = await _lock_employee(session, employee_id)
+    employee = await lock_employee(session, employee_id)
     if employee is None:
         raise BalanceEntryError("Сотрудник не найден.")
     if employee.termination_date is None and employee.employment_status == "terminated":
@@ -994,7 +998,7 @@ async def recalculate_balance(
         raise LeaveTypeNotSeededError(
             f"В справочнике нет основного вида отпуска {MAIN_LEAVE_TYPE_CODE!r}."
         )
-    employee = await _lock_employee(session, employee_id)
+    employee = await lock_employee(session, employee_id)
     if employee is None:
         raise BalanceEntryError("Сотрудник не найден.")
     old_hire_date, new_hire_date = changes["hire_date"]

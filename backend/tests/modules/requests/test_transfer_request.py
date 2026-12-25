@@ -630,7 +630,7 @@ async def test_the_approved_transfer_supersedes_the_original_and_can_be_cancelle
 
 async def test_a_pending_transfer_does_not_change_what_is_available(db_session) -> None:
     ctx = await make_ctx(db_session)
-    await load_calendar(db_session)
+    await load_calendar(db_session, years=(2026, 2027, 2028))
     original = await _leave(db_session, ctx, "annual_paid")
     await _leave(  # обычная заявка на согласовании держит 7 дней
         db_session, ctx, "annual_paid", start=D(2027, 9, 1), end=D(2027, 9, 7), status="pending"
@@ -643,7 +643,7 @@ async def test_a_pending_transfer_does_not_change_what_is_available(db_session) 
                 LeaveRequestCreate(
                     employee_id=ctx.employee_id,
                     leave_type_id=original.leave_type_id,
-                    start_date=D(2027, 1, 11),
+                    start_date=D(2028, 1, 11),
                     quantity=300,
                 ),
                 actor=await db_session.get_one(Account, ctx.hr_account_id),

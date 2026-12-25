@@ -753,7 +753,7 @@ async def _change_hire_date(engine: AsyncEngine, employee_id: int, hire_date: da
 
 
 async def test_for_update_alone_does_not_refresh_a_loaded_employee_populate_existing_does() -> None:
-    """Закрепляет то, на чём стоит `_lock_employee` (измерено на sqlalchemy 2.0.x):
+    """Закрепляет то, на чём стоит `lock_employee` (измерено на sqlalchemy 2.0.x):
     `get(..., with_for_update=True)` для уже загруженного объекта атрибуты НЕ
     обновляет, `populate_existing=True` - обновляет."""
     engine = get_engine()

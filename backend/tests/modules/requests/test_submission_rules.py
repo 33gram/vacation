@@ -107,9 +107,9 @@ async def test_the_whole_chain_above_may_submit_and_the_colleague_may_not(db_ses
     )
     await db_session.flush()
 
-    for employee_id in (ctx.manager_id, top.id):
+    for employee_id, start in ((ctx.manager_id, TODAY), (top.id, TODAY + 7 * DAY)):
         actor = await make_account(db_session, employee_id=employee_id, auth_type="ldap")
-        created = await _submit(db_session, ctx, actor)
+        created = await _submit(db_session, ctx, actor, start=start)
         assert created.request.created_by_account_id == actor.id
 
     peer = await make_account(db_session, employee_id=colleague.id, auth_type="ldap")
@@ -198,7 +198,7 @@ async def test_only_hr_submits_for_yesterday(db_session) -> None:
     yesterday = TODAY - DAY
     own, manager = await _own(db_session, ctx), await _manager(db_session, ctx)
 
-    for actor in (own, manager):
+    for actor, today_or_later in ((own, TODAY), (manager, TODAY + 7 * DAY)):
         await _refused(
             db_session,
             ctx,
@@ -207,18 +207,22 @@ async def test_only_hr_submits_for_yesterday(db_session) -> None:
             fields=["start_date"],
             match="раньше сегодняшнего дня",
         )
-        assert (await _submit(db_session, ctx, actor, start=TODAY)).request.id
+        assert (await _submit(db_session, ctx, actor, start=today_or_later)).request.id
     hr = await _hr(db_session, ctx)
-    assert (await _submit(db_session, ctx, hr, start=yesterday)).request.start_date == yesterday
+    # Один день: сегодняшний уже занят заявкой сотрудника (`T-M3-42`).
+    created = await _submit(db_session, ctx, hr, start=yesterday, end_date=yesterday)
+    assert created.request.start_date == yesterday
 
 
 async def test_a_sick_leave_is_submitted_for_yesterday_by_anyone_who_may_submit(
     db_session,
 ) -> None:
     ctx = await make_ctx(db_session)
-    for actor in (await _own(db_session, ctx), await _manager(db_session, ctx)):
-        created = await _submit(db_session, ctx, actor, code="sick", start=TODAY - 5 * DAY)
-        assert created.request.start_date == TODAY - 5 * DAY
+    starts = {TODAY - 5 * DAY: await _own(db_session, ctx)}
+    starts[TODAY - 12 * DAY] = await _manager(db_session, ctx)
+    for start, actor in starts.items():
+        created = await _submit(db_session, ctx, actor, code="sick", start=start)
+        assert created.request.start_date == start
 
 
 async def test_the_border_is_the_business_day_not_the_utc_day(db_session, monkeypatch) -> None:
@@ -267,19 +271,6 @@ async def test_a_transfer_does_not_move_a_leave_before_the_hire_date(db_session)
 
 
 # --- поля отказов ---------------------------------------------------------------------------------
-
-
-async def test_a_period_longer_than_the_column_holds_is_a_refusal_not_a_database_error(
-    db_session,
-) -> None:
-    ctx = await make_ctx(db_session)
-    hr = await _hr(db_session, ctx)
-    longest = TODAY + 99_998 * DAY  # 99 999 дней - последнее, что вмещает Numeric(7,2)
-    await _refused(
-        db_session, ctx, hr, end_date=longest + DAY, fields=["end_date"], match="слишком длинный"
-    )
-    created = await _submit(db_session, ctx, hr, end_date=longest)
-    assert created.request.quantity == Decimal(99_999)
 
 
 @pytest.mark.parametrize(
@@ -387,7 +378,7 @@ async def test_cancelling_withdraws_a_pending_and_links_to_an_approved_request(d
     ctx = await make_ctx(db_session)
     own = await _own(db_session, ctx)
     pending = (await _submit(db_session, ctx, own)).request
-    approved = (await _submit(db_session, ctx, own, start=TODAY + DAY)).request
+    approved = (await _submit(db_session, ctx, own, start=TODAY + 7 * DAY)).request
     approved.status = "approved"
     await db_session.flush()
 

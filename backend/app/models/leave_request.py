@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     CheckConstraint,
+    ColumnElement,
     Date,
     DateTime,
     ForeignKey,
@@ -12,8 +13,10 @@ from sqlalchemy import (
     Numeric,
     false,
     func,
+    or_,
     text,
 )
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -45,6 +48,8 @@ RELATED_TRANSFER = "transfer"
 RELATED_EXTENSION = "extension"
 RELATED_CANCELLATION = "cancellation"
 LEAVE_REQUEST_RELATED_KINDS = (RELATED_TRANSFER, RELATED_EXTENSION, RELATED_CANCELLATION)
+# Связанные заявки, которые отсутствием не являются: их читает `LeaveRequest.is_absence`.
+NOT_ABSENCE_KINDS = (RELATED_CANCELLATION,)
 
 
 def _values(values: tuple[str, ...]) -> str:
@@ -202,3 +207,18 @@ class LeaveRequest(Base):
     updated_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+    @hybrid_property
+    def is_absence(self) -> bool:
+        """«Это отсутствие» (`plan.md` §4 v1.57): заявка на ОТМЕНУ им не является, даже
+        согласованная (статус тот же `approved`). ОДИН предикат на загруженную строку
+        (`request.is_absence`) и на запрос (`.where(LeaveRequest.is_absence)`): обе формы читают
+        `NOT_ABSENCE_KINDS`, тест сверяет их на всех видах связи. Статуса не касается: какие
+        статусы ему нужны, выбирает читатель."""
+        return self.related_kind not in NOT_ABSENCE_KINDS
+
+    @is_absence.inplace.expression
+    @classmethod
+    def _is_absence_expression(cls) -> ColumnElement[bool]:
+        # `NULL NOT IN (...)` - не истина, поэтому заявка без связи названа явно.
+        return or_(cls.related_kind.is_(None), cls.related_kind.not_in(NOT_ABSENCE_KINDS))

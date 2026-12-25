@@ -1,5 +1,5 @@
 """Сервис отзыва заявки и отмены согласованной (T-M3-07, `FR-REQ-003`; правила - `plan.md` §4
-v1.47, `requirements.md` v1.53, раздел 13 п. 51 - решение заказчика от 16.12.2026).
+v1.47 и v1.58, `requirements.md` раздел 13 п. 51 и 66 - решения заказчика).
 
 Что делает:
 - `withdraw_leave_request` - ОТЗЫВ: `pending` -> `cancelled` ТОЙ ЖЕ строки вместе с
@@ -14,9 +14,11 @@ v1.47, `requirements.md` v1.53, раздел 13 п. 51 - решение зака
   ВЛАДЕЛЕЦ перехода - эта задача, ЗОВЁТ её `T-M3-22` в той же транзакции, что и
   `pending` -> `approved` связанной заявки.
 
-Право (п. 51): сотрудник, чьё отсутствие, и HR-администратор; руководитель - нет. Проверку делает
-САМ сервис (`can_withdraw_or_cancel`), а не эндпоинт: это право на переход состояния, и проверка
-только в роутере оставляла бы обойти её любому другому вызывающему. Эндпоинт `T-M3-21` превращает
+Право (п. 51 и 66). ОТМЕНА и ПЕРЕНОС согласованной (`can_cancel_or_transfer`): сотрудник, чьё
+отсутствие, и HR-администратор. ОТЗЫВ (`can_withdraw`): они же и автор заявки, пока он вправе
+подавать за этого сотрудника, - руководитель исправляет свою ошибку. Проверку делает
+САМ сервис, а не эндпоинт: это право на переход состояния, и проверка только в роутере оставляла бы
+обойти её любому другому вызывающему. Эндпоинт `T-M3-21` превращает
 `LeaveRequestPermissionError` в 404 - тот же ответ и тот же текст, что на «Заявка не найдена»
 (условие `T-M3-21`, ревью PR #214: по разнице ответов перебирались бы чужие id).
 
@@ -48,8 +50,10 @@ v1.47, `requirements.md` v1.53, раздел 13 п. 51 - решение зака
 ему не нужно.
 
 ГРАНИЦЫ: возврат дней в журнал (`usage_reversal`) - `T-M3-34`; эндпоинты `/cancel` и `/transfer` -
-`T-M3-21`; перенос - `transfer.py` (зовёт отсюда право, блокировку исходной, `require_absence` и
-`refuse_open_related`); вид связи `extension` - `T-M3-11`.
+`T-M3-21`; отзыв держит замок ЗАЯВКИ, а не сотрудника, и перевод сотрудника в другую команду,
+закоммиченный между проверкой права и `commit` отзыва, прежнего руководителя не остановит: он
+отзовёт свою же заявку (`plan.md` §4 v1.58); перенос - `transfer.py` (зовёт отсюда право,
+блокировку исходной, `require_absence` и `refuse_open_related`); вид связи `extension` - `T-M3-11`.
 """
 
 from __future__ import annotations
@@ -79,6 +83,7 @@ from app.modules.requests.service import (
     LeaveRequestNotFoundError,
     LeaveRequestPermissionError,
     LeaveRequestStateError,
+    can_submit_for,
 )
 
 # Виды связи, при согласовании которых исходная заявка становится `superseded`: отмена и перенос
@@ -92,14 +97,24 @@ class SupersedeError(RuntimeError):
     вызывающего (`T-M3-22`), а не пользователя: громкая, а не молчаливый пропуск."""
 
 
-def can_withdraw_or_cancel(actor: Account, request: LeaveRequest) -> bool:
-    """Вправе ли учётная запись отозвать заявку и инициировать отмену согласованной: сотрудник,
-    чьё отсутствие (`accounts.employee_id`), и роль `hr_admin`. `created_by_account_id` право НЕ
-    определяет (HR подаёт заявки от имени сотрудника). Чистая функция: экран может скрыть кнопку
-    тем же правилом."""
+def can_cancel_or_transfer(actor: Account, request: LeaveRequest) -> bool:
+    """Вправе ли учётная запись инициировать отмену или перенос согласованной заявки: сотрудник,
+    чьё отсутствие (`accounts.employee_id`), и роль `hr_admin`. Авторство заявки права не даёт."""
     if actor.role == HR_ADMIN_ROLE:
         return True
     return actor.employee_id is not None and actor.employee_id == request.employee_id
+
+
+async def can_withdraw(session: AsyncSession, actor: Account, request: LeaveRequest) -> bool:
+    """Вправе ли учётная запись отозвать заявку «На согласовании» (`FR-REQ-003/4`): те же, кто
+    отменяет, и автор заявки, пока он вправе подавать за этого сотрудника. Чужую заявку
+    руководитель не отзывает, а заявку сотрудника, ушедшего из его команды, - уже не отзывает.
+    Статуса не касается: его проверяет вызывающий."""
+    if can_cancel_or_transfer(actor, request):
+        return True
+    return request.created_by_account_id == actor.id and await can_submit_for(
+        session, actor, request.employee_id
+    )
 
 
 async def lock_request(session: AsyncSession, request_id: int) -> LeaveRequest:
@@ -117,9 +132,9 @@ async def lock_request(session: AsyncSession, request_id: int) -> LeaveRequest:
 
 
 def require_absence(request: LeaveRequest) -> None:
-    """Заявка на ОТМЕНУ отсутствием не является, даже согласованная (статус тот же `approved`,
-    `plan.md` §4 v1.51): отменять и переносить нечего. Согласованный перенос - отсутствие."""
-    if request.related_kind == RELATED_CANCELLATION:
+    """Отказ для заявки, которая не отсутствие (`LeaveRequest.is_absence`): отменять и переносить
+    нечего. Согласованный перенос - отсутствие."""
+    if not request.is_absence:
         raise LeaveRequestStateError(
             "Заявка на отмену - не отсутствие: её нельзя ни отменить, ни перенести"
         )
@@ -152,9 +167,10 @@ async def withdraw_leave_request(
     соединением с заявкой). Отзыв заявки уволенного РАЗРЕШЁН: он ничего не подаёт, а запрет оставил
     бы её «На согласовании» навсегда с занятыми днями (`plan.md` §4 v1.47)."""
     request = await lock_request(session, request_id)
-    if not can_withdraw_or_cancel(actor, request):
+    if not await can_withdraw(session, actor, request):
         raise LeaveRequestPermissionError(
-            "Отозвать заявку вправе сотрудник, чьё это отсутствие, и HR-администратор"
+            "Отозвать заявку вправе сотрудник, чьё это отсутствие, HR-администратор и "
+            "руководитель, который её подал"
         )
     if request.status != PENDING:
         raise LeaveRequestStateError("Отозвать можно только заявку в статусе «На согласовании»")
@@ -181,7 +197,7 @@ async def create_cancellation_request(
     Отмену НАЧАВШЕГОСЯ отсутствия (дата начала не позже бизнес-дня) создаёт только HR (п. 60). Это
     отказ состояния, а не права: заявку человек видит, и текст говорит, к кому идти."""
     original = await lock_request(session, original_id)
-    if not can_withdraw_or_cancel(actor, original):
+    if not can_cancel_or_transfer(actor, original):
         raise LeaveRequestPermissionError(
             "Инициировать отмену вправе сотрудник, чьё это отсутствие, и HR-администратор"
         )
@@ -227,7 +243,14 @@ async def cancel_leave_request(
     связанную заявку. Обе функции ниже блокируют ту же строку ещё раз - в одной транзакции это
     ничего не ждёт."""
     request = await lock_request(session, request_id)
-    if not can_withdraw_or_cancel(actor, request):
+    # Автору без права на отмену открыт только отзыв: по любому другому статусу он получает тот же
+    # отказ, что и по чужой заявке.
+    allowed = (
+        await can_withdraw(session, actor, request)
+        if request.status == PENDING
+        else can_cancel_or_transfer(actor, request)
+    )
+    if not allowed:
         raise LeaveRequestPermissionError(
             "Отменить заявку вправе сотрудник, чьё это отсутствие, и HR-администратор"
         )

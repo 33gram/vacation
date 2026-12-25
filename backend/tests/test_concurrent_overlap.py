@@ -11,6 +11,10 @@
   заявку, не увидев незакоммиченную;
 - увольнение и новая дата приёма: B прочитала сотрудника ДО замка, поэтому доказано ПЕРЕЧИТЫВАНИЕ:
   отказ идёт по значению, закоммиченному за время ожидания;
+- перевод сотрудника: право подачи проверено ДО замка и ещё раз под ним, поэтому прежний
+  руководитель получает отказ в праве, а не заявку в чужой команде;
+- отзыв руководителем своей заявки замка сотрудника не берёт: незакоммиченного перевода он не ждёт
+  и проходит (известная граница, `plan.md` §4 v1.58);
 - подача руководителя и подача его подчинённого: вторая ждёт (шаг согласования ссылается на строку
   руководителя) и проходит, взаимной блокировки нет.
 ГРАНИЦА: если первой прошла ПОДАЧА, увольнение проходит следом - заявок оно не проверяет
@@ -35,10 +39,12 @@ from app.models.leave_type import LeaveType
 from app.modules.employees.employee_service import deactivate_employee
 from app.modules.requests.service import (
     LeaveRequestError,
+    LeaveRequestPermissionError,
     LeaveRequestStateError,
     create_leave_request,
 )
 from app.modules.requests.transfer import create_transfer_request
+from app.modules.requests.withdrawal import withdraw_leave_request
 from app.schemas.employee import EmployeeDeactivate
 from app.schemas.leave_request import LeaveRequestCreate, LeaveTransferCreate
 from tests.business_day import seeded_business_today
@@ -70,8 +76,18 @@ class World:
             original = await session.get_one(LeaveRequest, self.original_id)
             self.employee_id, self.kind_id = original.employee_id, original.leave_type_id
             self.manager_id = (await session.get_one(Employee, self.employee_id)).manager_id
+            manager = Account(employee_id=self.manager_id, auth_type="ldap", role="employee")
+            session.add(manager)
+            await session.commit()
+            self.manager_account_id = manager.id
 
-    async def submit(self, session: AsyncSession, employee_id: int | None = None) -> None:
+    async def submit(
+        self,
+        session: AsyncSession,
+        employee_id: int | None = None,
+        *,
+        actor_id: int | None = None,
+    ) -> None:
         await create_leave_request(
             session,
             LeaveRequestCreate(
@@ -80,8 +96,15 @@ class World:
                 start_date=self.free,
                 end_date=self.free + 13 * DAY,
             ),
-            actor=await session.get_one(Account, self.hr_id),
+            actor=await session.get_one(Account, actor_id or self.hr_id),
         )
+
+    async def submit_by_the_manager(self, session: AsyncSession) -> None:
+        await self.submit(session, actor_id=self.manager_account_id)
+
+    async def move_to_another_team(self, session: AsyncSession) -> None:
+        (await session.get_one(Employee, self.employee_id)).manager_id = None
+        await session.flush()
 
     async def submit_for_the_manager(self, session: AsyncSession) -> None:
         await self.submit(session, self.manager_id)
@@ -205,6 +228,35 @@ async def test_a_hire_date_committed_during_the_wait_is_the_border(world, action
         await world.race(world.move_the_hire_date, getattr(world, action))
 
     assert await world.new_requests() == []
+
+
+async def test_a_change_of_the_team_committed_during_the_wait_takes_the_right_away(world) -> None:
+    with pytest.raises(LeaveRequestPermissionError, match="за свою команду"):
+        await world.race(world.move_to_another_team, world.submit_by_the_manager)
+
+    assert await world.new_requests() == []
+
+
+async def test_known_boundary_a_withdrawal_does_not_wait_for_a_change_of_the_team(world) -> None:
+    async with world.factory() as session:
+        await world.submit_by_the_manager(session)
+        await session.commit()
+        request_id = await session.scalar(
+            select(LeaveRequest.id).where(
+                LeaveRequest.created_by_account_id == world.manager_account_id
+            )
+        )
+
+    async with world.factory() as moving, world.factory() as session:
+        await world.move_to_another_team(moving)
+        manager = await session.get_one(Account, world.manager_account_id)
+        withdrawn = await asyncio.wait_for(
+            withdraw_leave_request(session, request_id, actor=manager), timeout=5
+        )
+        await moving.commit()
+        await session.commit()
+
+    assert (withdrawn.status, withdrawn.withdrawn_by_account_id) == ("cancelled", manager.id)
 
 
 async def test_the_submission_of_the_manager_only_delays_that_of_the_employee(world) -> None:

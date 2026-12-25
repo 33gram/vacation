@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 from decimal import Decimal
 
@@ -42,6 +43,11 @@ from tests.modules.requests.helpers import (
 )
 
 D = datetime.date
+# Конец любого отказа о пересечении: что делать.
+WHAT_TO_DO = (
+    ". Выберите другие даты. Чтобы занять эти, мешающую заявку нужно отозвать, а согласованную - "
+    "отменить: даты освободятся, когда отмену согласуют"
+)
 DAY = datetime.timedelta(days=1)
 NOW = datetime.datetime(2026, 12, 24, 9, 0, tzinfo=datetime.UTC)
 START = D(2027, 3, 1)
@@ -230,11 +236,11 @@ async def test_the_refusal_names_the_first_request_and_how_many_more(db_session)
     text = await _refused(db_session, _submit(db_session, ctx, end=END + 9 * DAY))
     assert text == (
         "Даты заняты другой заявкой сотрудника: «Отпуск без сохранения заработной платы», "
-        "01.03.2027 - 01.03.2027, на согласовании (мешает ещё заявок: 1)"
+        "01.03.2027 - 01.03.2027, на согласовании (мешает ещё заявок: 1)" + WHAT_TO_DO
     )
 
     text = await _refused(db_session, _submit(db_session, ctx, start=END, end=END))
-    assert text.endswith("14.03.2027 - 15.03.2027, согласована")
+    assert text.endswith("14.03.2027 - 15.03.2027, согласована" + WHAT_TO_DO)
     assert "СВ-77" not in text
 
 
@@ -246,6 +252,35 @@ async def test_the_end_date_found_from_the_number_of_days_is_compared(db_session
     await _refused(db_session, _submit(db_session, ctx, start=before, end=None, quantity=6))
     created = await _submit(db_session, ctx, start=before, end=None, quantity=5)
     assert created.request.end_date == START - DAY
+
+
+# Праздник внутри периода: 7 дней отпуска с 26 апреля занимают 8 календарных (1 мая не считается) и
+# кончаются 3 мая. Период, посчитанный по количеству дней, последнего дня не увидел бы.
+SPRING, SPRING_LAST = D(2027, 4, 26), D(2027, 5, 3)
+
+
+async def test_the_last_day_after_a_holiday_is_compared_for_a_new_request(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session)
+    await _existing(db_session, ctx, start=SPRING_LAST, end=SPRING_LAST)
+    leave = {"start": SPRING, "end": None, "confirm_balance_overrun": True}
+
+    await _refused(db_session, _submit(db_session, ctx, "annual_paid", quantity=7, **leave))
+    created = await _submit(db_session, ctx, "annual_paid", quantity=6, **leave)
+    assert created.request.end_date == SPRING_LAST - DAY
+
+
+async def test_the_last_day_after_a_holiday_is_held_by_an_existing_request(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session)
+    existing = await _submit(
+        db_session, ctx, "annual_paid", start=SPRING, end=SPRING_LAST, confirm_balance_overrun=True
+    )
+    assert existing.request.quantity == 7
+
+    await _refused(db_session, _submit(db_session, ctx, start=SPRING_LAST, end=SPRING_LAST))
+    after = SPRING_LAST + DAY
+    assert (await _submit(db_session, ctx, start=after, end=after)).request.id
 
 
 async def test_the_overlap_comes_before_the_warning_about_the_balance(db_session) -> None:
@@ -262,11 +297,11 @@ async def test_the_overlap_comes_before_the_warning_about_the_balance(db_session
 # --- перенос --------------------------------------------------------------------------------------
 
 
-async def _transfer(session, ctx: Ctx, original: LeaveRequest, start, end):
+async def _transfer(session, ctx: Ctx, original: LeaveRequest, start, end, **extra):
     return await create_transfer_request(
         session,
         original.id,
-        LeaveTransferCreate(start_date=start, end_date=end),
+        LeaveTransferCreate(start_date=start, end_date=end, **extra),
         actor=await session.get_one(Account, ctx.hr_account_id),
         now=NOW,
     )
@@ -289,6 +324,19 @@ async def test_fr_req_001_6_a_transfer_is_compared_with_all_but_its_original(db_
     )
     moved = await _transfer(db_session, ctx, original, START + 5 * DAY, END + 5 * DAY)
     assert moved.request.related_request_id == original.id
+
+
+async def test_the_last_day_after_a_holiday_is_compared_for_a_transfer(db_session) -> None:
+    ctx = await make_ctx(db_session)
+    await load_calendar(db_session)
+    original = await _existing(db_session, ctx, "annual_paid")
+    await _existing(db_session, ctx, start=SPRING_LAST, end=SPRING_LAST)
+
+    await _refused(
+        db_session, _transfer(db_session, ctx, original, SPRING, None, quantity=7)
+    )
+    moved = await _transfer(db_session, ctx, original, SPRING, None, quantity=6)
+    assert moved.request.end_date == SPRING_LAST - DAY
 
 
 async def test_a_second_transfer_may_return_to_the_dates_of_the_first_request(db_session) -> None:
@@ -334,7 +382,8 @@ async def test_the_dates_are_held_until_the_cancellation_is_approved(db_session)
     ).request
 
     text = await _refused(db_session, _submit(db_session, ctx))
-    assert text.endswith("согласована")  # мешает одна исходная, заявка на отмену не считается
+    # мешает одна исходная, заявка на отмену не считается
+    assert text.endswith(", согласована" + WHAT_TO_DO)
 
     await _approve(db_session, cancellation)
     assert (await _submit(db_session, ctx)).request.id
@@ -343,12 +392,9 @@ async def test_the_dates_are_held_until_the_cancellation_is_approved(db_session)
 # --- замок и HTTP ---------------------------------------------------------------------------------
 
 
-async def test_a_person_without_the_right_does_not_take_the_lock(db_session) -> None:
-    ctx, stranger = await make_ctx(db_session), await make_ctx(db_session)
-    kind = await kind_by_code(db_session, "unpaid")
-    payload = LeaveRequestCreate(
-        employee_id=ctx.employee_id, leave_type_id=kind.id, start_date=START, end_date=END
-    )
+@contextlib.contextmanager
+def _employee_locks():
+    """Запросы, которыми за время блока брали замок строки сотрудника."""
     locked: list[str] = []
 
     def record(_conn, _cursor, statement, *_args) -> None:
@@ -358,15 +404,34 @@ async def test_a_person_without_the_right_does_not_take_the_lock(db_session) -> 
     engine = get_engine().sync_engine
     event.listen(engine, "before_cursor_execute", record)
     try:
-        actor = await db_session.get_one(Account, stranger.own_account_id)
-        with pytest.raises(LeaveRequestPermissionError):
-            await create_leave_request(db_session, payload, actor=actor)
-        assert locked == []
-        own = await db_session.get_one(Account, ctx.own_account_id)
-        await create_leave_request(db_session, payload, actor=own)
-        assert len(locked) == 1  # вид без остатка: замок берёт сама подача
+        yield locked
     finally:
         event.remove(engine, "before_cursor_execute", record)
+
+
+@pytest.mark.parametrize("action", ["submit", "transfer"])
+async def test_a_person_without_the_right_does_not_take_the_lock(db_session, action) -> None:
+    ctx, stranger = await make_ctx(db_session), await make_ctx(db_session)
+    kind = await kind_by_code(db_session, "unpaid")
+    original = await _existing(db_session, ctx, start=END + 30 * DAY, end=END + 43 * DAY)
+
+    async def act(account_id: int) -> None:
+        actor = await db_session.get_one(Account, account_id)
+        if action == "transfer":
+            payload = LeaveTransferCreate(start_date=START, end_date=END)
+            await create_transfer_request(db_session, original.id, payload, actor=actor)
+        else:
+            payload = LeaveRequestCreate(
+                employee_id=ctx.employee_id, leave_type_id=kind.id, start_date=START, end_date=END
+            )
+            await create_leave_request(db_session, payload, actor=actor)
+
+    with _employee_locks() as locked:
+        with pytest.raises(LeaveRequestPermissionError):
+            await act(stranger.own_account_id)
+        assert locked == []
+        await act(ctx.own_account_id)
+        assert len(locked) == 1  # вид без остатка: замок берёт само действие
 
 
 async def test_fr_req_001_6_a_double_post_is_201_and_409(api_client, db_session) -> None:
@@ -389,6 +454,6 @@ async def test_fr_req_001_6_a_double_post_is_201_and_409(api_client, db_session)
     assert (first.status_code, second.status_code) == (201, 409)
     assert second.json() == {
         "detail": "Даты заняты другой заявкой сотрудника: «Отпуск без сохранения заработной "
-        "платы», 01.03.2027 - 14.03.2027, на согласовании"
+        "платы», 01.03.2027 - 14.03.2027, на согласовании" + WHAT_TO_DO
     }
     assert await _rows(db_session) == rows

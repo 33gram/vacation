@@ -199,6 +199,14 @@ async def can_submit_for(session: AsyncSession, actor: Account, employee_id: int
     return await is_in_management_chain(session, actor.employee_id, employee_id)
 
 
+async def _require_right_to_submit(session: AsyncSession, actor: Account, employee_id: int) -> None:
+    if not await can_submit_for(session, actor, employee_id):
+        raise LeaveRequestPermissionError(
+            "Подать заявку можно за себя, руководителю - за свою команду, HR-администратору - за "
+            "любого сотрудника"
+        )
+
+
 async def create_leave_request(
     session: AsyncSession,
     payload: LeaveRequestCreate,
@@ -209,15 +217,13 @@ async def create_leave_request(
     employee = await session.get(Employee, payload.employee_id)
     if employee is None:
         raise LeaveRequestNotFoundError("Сотрудник не найден")
-    if not await can_submit_for(session, actor, employee.id):
-        raise LeaveRequestPermissionError(
-            "Подать заявку можно за себя, руководителю - за свою команду, HR-администратору - за "
-            "любого сотрудника"
-        )
+    await _require_right_to_submit(session, actor, employee.id)
     # Под замком и перечитана: увольнение и дата приёма, закоммиченные за время ожидания, действуют.
     employee = await lock_employee(session, employee.id)
     if employee is None:
         raise LeaveRequestNotFoundError("Сотрудник не найден")
+    # И право: за время ожидания сотрудника могли перевести в другую команду (ревью PR #218, П1).
+    await _require_right_to_submit(session, actor, employee.id)
     if employee.employment_status == "terminated":
         # `FR-EMP-004/1`: подача новых заявок от имени уволенного блокируется.
         raise LeaveRequestStateError("Сотрудник уволен: подача новых заявок от его имени закрыта")
@@ -543,9 +549,11 @@ async def refuse_overlap(
         return
     name, start, end, status, count = found
     more = f" (мешает ещё заявок: {count - 1})" if count > 1 else ""
+    # Что делать, сказано одинаково для любого состояния: мешающих может быть несколько, разных.
     raise LeaveRequestStateError(
         f"Даты заняты другой заявкой сотрудника: «{name}», {start:%d.%m.%Y} - {end:%d.%m.%Y}, "
-        f"{_OCCUPYING[status]}{more}"
+        f"{_OCCUPYING[status]}{more}. Выберите другие даты. Чтобы занять эти, мешающую заявку "
+        "нужно отозвать, а согласованную - отменить: даты освободятся, когда отмену согласуют"
     )
 
 

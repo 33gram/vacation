@@ -995,7 +995,14 @@ async def test_the_related_request_of_another_employee_or_kind_does_not_stop_the
     related.request.related_request_id = first.request.id
     related.request.related_kind = "extension"
     await db_session.flush()
-    await _submit(db_session, ctx, other_kind)
+    own = await _submit(db_session, ctx, other_kind)
 
     assert await reserved_quantity(db_session, ctx.employee_id, kind.id) == Decimal(0)
     assert await reserved_quantity(db_session, ctx.employee_id, other_kind.id) == Decimal(28)
+
+    # продление по другому виду у ТОГО ЖЕ сотрудника (ревью PR #218, С4)
+    extension = await _submit(db_session, ctx, other_kind, start=NEXT, confirm_balance_overrun=True)
+    extension.request.related_request_id = own.request.id
+    extension.request.related_kind = "extension"
+    await db_session.flush()
+    assert await reserved_quantity(db_session, ctx.employee_id, kind.id) == Decimal(0)

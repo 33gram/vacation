@@ -274,7 +274,7 @@ async def test_a_missing_request_is_the_same_404(world) -> None:
         assert (response.status_code, response.json()) == (404, {"detail": "Заявка не найдена"})
 
 
-async def test_fr_appr_002_1_the_request_of_a_manager_goes_to_the_one_above(world) -> None:
+async def test_fr_appr_002_the_request_of_a_manager_goes_to_the_one_above(world) -> None:
     request_id = await world.new("boss", "boss")
 
     first, second = await world.steps(request_id)
@@ -284,7 +284,7 @@ async def test_fr_appr_002_1_the_request_of_a_manager_goes_to_the_one_above(worl
     assert (await world.approve(request_id, "top", "hr"))["status"] == "approved"
 
 
-async def test_fr_appr_002_1_the_request_from_the_top_goes_straight_to_hr(world) -> None:
+async def test_fr_appr_002_the_request_from_the_top_goes_straight_to_hr(world) -> None:
     request_id = await world.new("top", "top")
 
     assert [step.approver_role for step in await world.steps(request_id)] == ["hr_admin"]

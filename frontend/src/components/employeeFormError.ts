@@ -1,4 +1,4 @@
-import { fieldError, formValidation, violationList, withoutFieldPrefixes } from "../api/errors";
+import { formValidation, prefixedMessages, violationList, withoutFieldPrefixes } from "../api/errors";
 import type { EmployeeFormValues } from "./EmployeeForm";
 
 // Поля формы сотрудника (имена `Form.Item` в `EmployeeForm`); поле «Пароль» в теле запроса называется
@@ -27,8 +27,8 @@ export interface EmployeeFormSubmitError {
 /** Разбор `error.detail` из `POST /api/employees`/`PUT /api/employees/
  * {id}` в форму, которую понимает `EmployeeForm` — было продублировано
  * дословно в `EmployeeCreatePage` и `EmployeeCardPage` (PR #153 review,
- * п. 3). Ровно три формы ответа 400 (`api/errors.ts`): префикс поля
- * (`email: …`), список нарушений парольной политики
+ * п. 3). Ровно три формы отказа (`api/errors.ts`): префиксы полей
+ * (`email: …; auth_type: …` - каждое сообщение под своим полем), список нарушений парольной политики
  * (`PasswordPolicyViolationOut[]`) — обе узнаются по форме `detail`, не
  * по эндпоинту, — и всё остальное показывается как есть (`ui.md` §7).
  * `fallbackMessage` — единственное, что осталось разным между create и
@@ -49,11 +49,17 @@ export function parseEmployeeFormError(
       generalError: validation.generalError,
     };
   }
-  const matchedFieldError = fieldError(detail, EMPLOYEE_FORM_FIELDS);
+  const prefixed = prefixedMessages(detail, [
+    ...EMPLOYEE_FORM_FIELDS,
+    ...Object.keys(PASSWORD_ALIASES),
+  ]);
   const violations = violationList(detail);
   return {
-    fieldErrors: matchedFieldError ? [matchedFieldError] : [],
+    fieldErrors: (prefixed ?? []).map(({ field, message }) => ({
+      field: (PASSWORD_ALIASES as Record<string, string>)[field] ?? field,
+      message,
+    })),
     violatedCodes: violations ? new Set(violations.map((violation) => violation.code)) : null,
-    generalError: !matchedFieldError && !violations ? (withoutFieldPrefixes(detail) ?? fallbackMessage) : null,
+    generalError: !prefixed && !violations ? (withoutFieldPrefixes(detail) ?? fallbackMessage) : null,
   };
 }

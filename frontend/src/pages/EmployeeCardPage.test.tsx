@@ -916,3 +916,132 @@ describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
     expect(screen.queryByText(/с датой позже даты увольнения/)).not.toBeInTheDocument();
   });
 });
+
+describe("access fields the viewer may not change (FR-EMP-001/8, T-M1-68)", () => {
+  const PRIVILEGED = employeeResponse({
+    id: 2,
+    full_name: "Петров Пётр Петрович",
+    department_id: 1,
+    manager_id: 1,
+    email: "petrov@company.local",
+    auth_type: "local",
+    can_change_access: false,
+    can_deactivate: false,
+  });
+
+  /** Карточка `employee` и ответ на `PUT`; возвращает тела отправленных запросов. */
+  function openCard(employee: typeof PRIVILEGED, put: { status: number; body: unknown }) {
+    const sent: Record<string, unknown>[] = [];
+    setAccessToken("token");
+    setFetchHandler((method, pathname, init) => {
+      if (method === "GET" && pathname === "/api/auth/me") {
+        return { status: 200, body: meResponse({ role: "hr_admin", must_change_password: false }) };
+      }
+      if (method === "GET" && pathname === "/api/departments") {
+        return { status: 200, body: DEPARTMENTS };
+      }
+      if (method === "GET" && pathname === "/api/employees") {
+        return { status: 200, body: [MANAGER, employee] };
+      }
+      if (method === "GET" && pathname === "/api/employees/2") {
+        return { status: 200, body: employee };
+      }
+      if (method === "GET" && pathname === "/api/auth/password-policy") {
+        return { status: 200, body: [] };
+      }
+      if (method === "PUT" && pathname === "/api/employees/2") {
+        sent.push(JSON.parse(String(init?.body)));
+        return put;
+      }
+      return null;
+    });
+    renderApp("/employees/2");
+    return sent;
+  }
+
+  it("shows them read-only with the reason, and still sends their previous values", async () => {
+    const user = userEvent.setup();
+    const sent = openCard(PRIVILEGED, { status: 200, body: PRIVILEGED });
+
+    await user.click(await screen.findByRole("button", { name: "Редактировать" }));
+
+    expect(screen.getByLabelText("E-mail")).toBeDisabled();
+    expect(screen.getByRole("radio", { name: "Локальный пароль" })).toBeDisabled();
+    expect(screen.getByRole("radio", { name: "Корпоративный каталог (LDAP)" })).toBeDisabled();
+    expect(screen.getAllByText("Меняет системный администратор")).toHaveLength(2);
+
+    const position = screen.getByLabelText("Должность");
+    expect(position).toBeEnabled();
+    await user.clear(position);
+    await user.type(position, "Директор");
+    await user.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({
+      position: "Директор",
+      email: "petrov@company.local",
+      auth_type: "local",
+      new_password: null,
+    });
+  });
+
+  it("does not stop on a stored e-mail the form rule would refuse: the viewer cannot fix it", async () => {
+    const user = userEvent.setup();
+    const sent = openCard(
+      { ...PRIVILEGED, email: "petrov" },
+      { status: 200, body: PRIVILEGED },
+    );
+
+    await user.click(await screen.findByRole("button", { name: "Редактировать" }));
+    await user.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ email: "petrov" });
+  });
+
+  it("offers no deactivation without the right", async () => {
+    openCard(PRIVILEGED, { status: 200, body: PRIVILEGED });
+    await screen.findByRole("button", { name: "Редактировать" });
+    expect(screen.queryByRole("button", { name: "Деактивировать" })).not.toBeInTheDocument();
+  });
+
+  it("follows the two answers separately: the access is closed, the deactivation is open", async () => {
+    const user = userEvent.setup();
+    openCard({ ...PRIVILEGED, can_deactivate: true }, { status: 200, body: PRIVILEGED });
+
+    expect(await screen.findByRole("button", { name: "Деактивировать" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Редактировать" }));
+    expect(screen.getByLabelText("E-mail")).toBeDisabled();
+  });
+
+  it("puts every refusal of the server under its own field when the right changed meanwhile", async () => {
+    const user = userEvent.setup();
+    openCard(
+      { ...PRIVILEGED, auth_type: "ldap", can_change_access: true },
+      {
+        status: 403,
+        body: {
+          detail:
+            "email: Почту меняет администратор.; auth_type: Вход меняет администратор.; " +
+            "new_password: Пароль меняет администратор.",
+        },
+      },
+    );
+
+    await user.click(await screen.findByRole("button", { name: "Редактировать" }));
+    expect(screen.queryByText("Меняет системный администратор")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: "Локальный пароль" }));
+    await user.type(await screen.findByLabelText("Новый пароль"), "Zv7!kq#Lm2pR");
+    await user.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    for (const [label, message] of [
+      ["E-mail", "Почту меняет администратор."],
+      ["Способ входа", "Вход меняет администратор."],
+      ["Новый пароль", "Пароль меняет администратор."],
+    ]) {
+      const text = await screen.findByText(message);
+      const item = text.closest(".ant-form-item") as HTMLElement;
+      expect(within(item).getByText(label)).toBeInTheDocument();
+    }
+  });
+});

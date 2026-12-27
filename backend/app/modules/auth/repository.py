@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account
@@ -28,6 +28,13 @@ async def get_account_by_login(session: AsyncSession, login: str) -> Account | N
 async def get_active_ldap_settings(session: AsyncSession) -> LdapSettings | None:
     result = await session.execute(select(LdapSettings).where(LdapSettings.is_active.is_(True)))
     return result.scalars().first()
+
+
+def account_acts(account: type[Account], card: type[Employee]) -> ColumnElement[bool]:
+    """«Действующий» - одно определение на согласование (`approvals/step_right.py`) и на последнего
+    системного администратора (`employees/access_rights.py`): запись включена, карточка, если она
+    есть, не уволена. Наличие записи обеспечивает соединение с ней."""
+    return and_(account.is_active, or_(card.id.is_(None), card.employment_status == "active"))
 
 
 async def count_active_system_admins(session: AsyncSession) -> int:

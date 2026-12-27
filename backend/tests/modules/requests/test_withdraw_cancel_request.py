@@ -626,7 +626,7 @@ async def _deactivate(session, ctx: Ctx, employee_id: int) -> None:
         session,
         employee_id,
         EmployeeDeactivate(termination_date=datetime.date(2026, 6, 1)),
-        actor_account_id=ctx.hr_account_id,
+        actor=await _acc(session, ctx.hr_account_id),
     )
 
 

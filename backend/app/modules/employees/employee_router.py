@@ -35,6 +35,11 @@ from app.modules.balances.service import (
     count_entries_after_date,
 )
 from app.modules.employees import employee_service
+from app.modules.employees.access_rights import (
+    AccessChangeForbiddenError,
+    DeactivationForbiddenError,
+    LastSystemAdminError,
+)
 from app.modules.employees.import_parsing import ImportFileError, parse_import_file
 from app.modules.employees.import_service import import_employees
 from app.modules.employees.unique_violations import UniqueValueConflictError
@@ -66,7 +71,7 @@ async def get_employees(
     employees = await employee_service.list_visible_employees(
         session, account, include_terminated=include_terminated
     )
-    return await employee_service.to_employee_out_list(session, employees)
+    return await employee_service.to_employee_out_list(session, employees, viewer=account)
 
 
 @router.post(
@@ -78,7 +83,7 @@ async def get_employees(
 async def create_employee(
     payload: EmployeeCreate,
     session: AsyncSession = Depends(get_db_session),
-    _: Account = Depends(_require_employee_admin),
+    account: Account = Depends(_require_employee_admin),
 ) -> EmployeeOut:
     # PR #143 review, коммит 1: WeakPasswordError из create_employee (не
     # только ValueError) ловится сеткой уровня приложения (`main.py`),
@@ -90,7 +95,7 @@ async def create_employee(
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    return await employee_service.to_employee_out(session, employee)
+    return await employee_service.to_employee_out(session, employee, viewer=account)
 
 
 @router.post("/import", response_model=ImportSummary, responses=error_responses(400))
@@ -149,7 +154,7 @@ async def get_employee(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Недостаточно прав для просмотра карточки сотрудника"
         )
-    return await employee_service.to_employee_out(session, employee)
+    return await employee_service.to_employee_out(session, employee, viewer=account)
 
 
 @router.put(
@@ -170,10 +175,12 @@ async def update_employee(
     # частично применённых изменений в БД, см. тело коммита.
     try:
         employee = await employee_service.update_employee(
-            session, employee_id, payload, actor_account_id=account.id
+            session, employee_id, payload, actor=account
         )
     except employee_service.EmployeeNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except AccessChangeForbiddenError as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
     except (BalanceConflictError, UniqueValueConflictError) as exc:
         # 409: правка конфликтует с уже записанными событиями журнала (правило кодов
         # отказа, `CLAUDE.md`) - тот же класс, что дубль уникального поля.
@@ -181,13 +188,13 @@ async def update_employee(
     except (ValueError, BalanceEntryError) as exc:
         # 400: запрос недопустим сам по себе (бизнес-правило, не связанное с записями).
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    return await employee_service.to_employee_out(session, employee)
+    return await employee_service.to_employee_out(session, employee, viewer=account)
 
 
 @router.post(
     "/{employee_id}/deactivate",
     response_model=EmployeeDeactivateOut,
-    responses=error_responses(400, 404),
+    responses=error_responses(400, 404, 409),
 )
 async def deactivate_employee(
     employee_id: DbId,
@@ -197,13 +204,17 @@ async def deactivate_employee(
 ) -> EmployeeDeactivateOut:
     try:
         employee = await employee_service.deactivate_employee(
-            session, employee_id, payload, actor_account_id=account.id
+            session, employee_id, payload, actor=account
         )
     except employee_service.EmployeeNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except DeactivationForbiddenError as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    except LastSystemAdminError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    card = await employee_service.to_employee_out(session, employee)
+    card = await employee_service.to_employee_out(session, employee, viewer=account)
     # Предупреждение `FR-EMP-004/11` (раздел 13 п. 46): деактивация уже прошла и закоммичена,
     # события позже даты увольнения только называются; ту же функцию зовёт ответ остатка.
     # `termination_date` у только что уволенного задан всегда.

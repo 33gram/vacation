@@ -45,7 +45,7 @@ async def test_the_card_cannot_name_its_own_employee_as_the_manager(db_session) 
 
     with pytest.raises(ValueError, match="manager_id: сотрудник не может быть руководителем"):
         await employee_service.update_employee(
-            db_session, employee.id, payload, actor_account_id=actor.id
+            db_session, employee.id, payload, actor=actor
         )
 
     assert employee.manager_id is None

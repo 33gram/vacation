@@ -44,6 +44,8 @@ export function stringDetail(detail: unknown): string | null {
 export const FIELD_ERROR_PREFIXES = [
   "manager_id",
   "email",
+  "auth_type",
+  "new_password",
   "personnel_number",
   "department_id",
   "head_employee_id",

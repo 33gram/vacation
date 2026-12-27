@@ -26,7 +26,12 @@ from app.modules.business_rules import business_day
 from app.modules.requests import decision
 from app.modules.requests.decision import CurrentStepMissingError, approve_leave_request
 from app.modules.requests.withdrawal import SupersedeError
-from tests.modules.auth.factories import bearer_header, make_account, make_employee
+from tests.modules.auth.factories import (
+    bearer_header,
+    make_account,
+    make_department,
+    make_employee,
+)
 from tests.modules.requests.helpers import give_balance, kind_by_code, make_ctx, make_kind
 
 URL = "/api/leave-requests"
@@ -703,3 +708,47 @@ async def test_known_boundary_a_sick_leave_is_approved_without_the_document_numb
     decided = await world.approve(request_id, "boss", "hr")
 
     assert (decided["status"], decided["has_document"]) == ("approved", False)
+
+
+async def test_known_boundary_hr_closes_only_the_step_of_their_ordinary_manager(world) -> None:
+    """ГРАНИЦА (`T-M1-68`): HR-администратор по-прежнему задаёт пароль рядовому руководителю и может
+    закрыть за него шаг по своей заявке. Шаг HR - нет: его закрывает другой (п. 67)."""
+    password, own_password = "Zv7!kq#Lm2pR", "Qx4$wn&Tb9sD"
+    department = await make_department(world.session, name="Граница")
+    await world.card("hr2", manager_id=world.cards["boss"])
+    await world.card("boss", department_id=department.id)
+    boss = await world.session.get_one(Employee, world.cards["boss"])
+    request_id = await world.new("hr2", "hr2")
+
+    taken = await world.client.put(
+        f"/api/employees/{boss.id}",
+        json={
+            "full_name": boss.full_name,
+            "personnel_number": boss.personnel_number,
+            "department_id": boss.department_id,
+            "position": boss.position,
+            "hire_date": boss.hire_date.isoformat(),
+            "manager_id": boss.manager_id,
+            "email": boss.email,
+            "work_schedule_type": "standard",
+            "auth_type": "local",
+            "new_password": password,
+        },
+        headers=world.headers["hr2"],
+    )
+    assert taken.status_code == 200, taken.text
+    login = await world.client.post(
+        "/api/auth/login", json={"login": boss.email, "password": password}
+    )
+    world.headers["boss"] = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    changed = await world.client.post(
+        "/api/auth/password/change",
+        json={"current_password": password, "new_password": own_password},
+        headers=world.headers["boss"],
+    )
+    assert changed.status_code == 204, changed.text
+
+    assert (await world.act("approve", request_id, "boss")).status_code == 200
+    await world.refused(403, "approve", request_id, "boss", 2)
+    await world.refused(403, "approve", request_id, "hr2", 2)
+    assert (await world.approve(request_id, "hr", first=2))["status"] == "approved"

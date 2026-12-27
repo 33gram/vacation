@@ -28,6 +28,14 @@ from app.modules.auth.repository import get_account_by_employee_id
 from app.modules.balances.service import recalculate_balance, record_termination_closeout
 from app.modules.business_rules.business_day import business_today, business_zone
 from app.modules.business_rules.service import PASSWORD_MIN_LENGTH, get_int
+from app.modules.employees.access_rights import (
+    changed_access_fields,
+    log_access_change,
+    may_change_access,
+    may_deactivate,
+    require_access_change,
+    require_deactivation,
+)
 from app.modules.employees.unique_violations import (
     UniqueValueConflictError,
     email_conflict_message,
@@ -111,7 +119,7 @@ class EmployeeAccountMissingError(Exception):
     работой сервиса."""
 
 
-def _employee_out(employee: Employee, account: Account) -> EmployeeOut:
+def _employee_out(employee: Employee, account: Account, viewer: Account) -> EmployeeOut:
     return EmployeeOut(
         id=employee.id,
         full_name=employee.full_name,
@@ -126,10 +134,14 @@ def _employee_out(employee: Employee, account: Account) -> EmployeeOut:
         termination_date=employee.termination_date,
         leave_category=employee.leave_category,
         auth_type=account.auth_type,
+        can_change_access=may_change_access(viewer, account),
+        can_deactivate=may_deactivate(viewer, account),
     )
 
 
-async def to_employee_out(session: AsyncSession, employee: Employee) -> EmployeeOut:
+async def to_employee_out(
+    session: AsyncSession, employee: Employee, *, viewer: Account
+) -> EmployeeOut:
     """`T-M1-52`: собирает `EmployeeOut`, включая `auth_type` — живёт на
     связанной `accounts` строке, не на `employee`, поэтому здесь отдельный
     запрос, а не голый `EmployeeOut.model_validate(employee)`, как раньше.
@@ -145,11 +157,11 @@ async def to_employee_out(session: AsyncSession, employee: Employee) -> Employee
     account = await get_account_by_employee_id(session, employee.id)
     if account is None:
         raise EmployeeAccountMissingError(f"У сотрудника {employee.id} нет учётной записи")
-    return _employee_out(employee, account)
+    return _employee_out(employee, account, viewer)
 
 
 async def to_employee_out_list(
-    session: AsyncSession, employees: list[Employee]
+    session: AsyncSession, employees: list[Employee], *, viewer: Account
 ) -> list[EmployeeOut]:
     """Пакетный вариант `to_employee_out` для `GET /api/employees` — один
     запрос счётов на весь список, а не N+1 на штате до 750 человек
@@ -165,7 +177,7 @@ async def to_employee_out_list(
         account = accounts_by_employee_id.get(employee.id)
         if account is None:
             raise EmployeeAccountMissingError(f"У сотрудника {employee.id} нет учётной записи")
-        out.append(_employee_out(employee, account))
+        out.append(_employee_out(employee, account, viewer))
     return out
 
 
@@ -350,21 +362,32 @@ async def _apply_auth_type_change(
         )
 
 
+async def _lock_account(session: AsyncSession, account: Account) -> None:
+    """Строка учётной записи под замком и с последними зафиксированными значениями. `FOR NO KEY
+    UPDATE`: полный `FOR UPDATE` ждал бы вставок, ссылающихся на запись как на автора."""
+    await session.refresh(account, with_for_update={"key_share": True})
+
+
 async def update_employee(
     session: AsyncSession,
     employee_id: int,
     payload: EmployeeUpdate,
     *,
-    actor_account_id: int,
+    actor: Account,
 ) -> Employee:
     """Правка карточки. Если изменилось поле из `BALANCE_RECALCULATION_FIELDS`
     (дата приёма), в ТОЙ ЖЕ транзакции выполняется пересчёт остатка
-    (`FR-BAL-003`, `T-M2-07`) от имени `actor_account_id`; отказ пересчёта
+    (`FR-BAL-003`, `T-M2-07`) от имени `actor`; отказ пересчёта
     (`BalanceEntryError`) уходит вызывающему, и `commit` не вызывается (проверено
     тестом); что правка карточки при этом не сохраняется, обеспечивает закрытие
     сессии без фиксации в `get_db_session` - в тестах сессия общая, там это не
     проверяется. К журналу
-    остатка модуль обращается только через функции `balances`."""
+    остатка модуль обращается только через функции `balances`.
+
+    Право менять способ входа, пароль и e-mail (`access_rights`) проверяется первым после «сотрудник
+    найден», до любой записи. Замки: цепочка подчинения (если в запросе есть руководитель) ->
+    учётная запись -> сотрудник; тот же порядок у `deactivate_employee`, импорт и
+    `update_department` берут цепочку до записи строк."""
     employee = await session.get(Employee, employee_id)
     if employee is None:
         raise EmployeeNotFoundError(f"Сотрудник {employee_id} не найден")
@@ -375,6 +398,17 @@ async def update_employee(
     account = await get_account_by_employee_id(session, employee.id)
     if account is None:
         raise ValueError(f"У сотрудника {employee_id} нет привязанной учётной записи")
+
+    if payload.manager_id is not None:
+        await lock_management_chain(session)
+    # Роль и прежние значения - под замком строк, которые меняются: иначе устаревший e-mail из
+    # запроса сошёл бы за прежний. Нужен именно `refresh`: `session.get(..., with_for_update=True)`
+    # для уже загруженного объекта атрибуты не обновляет.
+    await _lock_account(session, account)
+    await session.refresh(employee, with_for_update=True)
+    access_fields = changed_access_fields(employee, account, payload)
+    require_access_change(actor, account, access_fields)
+    actor_account_id = actor.id
 
     # `FR-EMP-004/3`, второй путь к инварианту «дата увольнения не раньше даты приёма» (ревью
     # PR #207): без этой проверки дата приёма уволенного сдвигалась позже даты увольнения, и
@@ -391,7 +425,6 @@ async def update_employee(
     if payload.manager_id is not None:
         if payload.manager_id == employee.id:
             raise ValueError("manager_id: сотрудник не может быть руководителем самому себе")
-        await lock_management_chain(session)
         await _require_active_manager_reference(session, payload.manager_id)
         # Цикл по цепочке подчинения: запрещаем, если сам сотрудник уже
         # стоит выше предлагаемого руководителя — иначе после правки он
@@ -405,16 +438,6 @@ async def update_employee(
     await _require_email_free(session, payload.email, exclude_employee_id=employee.id)
     await _apply_auth_type_change(session, account, payload)
 
-    # Строка сотрудника берётся под замок ЗДЕСЬ - после цепочки подчинения (если
-    # она была нужна), перед чтением "было". Порядок "цепочка -> строка" тот же,
-    # что у `deactivate_employee`, `import_employees` и `update_department`
-    # (они берут цепочку до записи строк); замок строки в начале функции дал бы
-    # обратный порядок и взаимную блокировку. До этого места объект `employee`
-    # не изменялся (меняются `account` и, ниже, поля карточки), поэтому
-    # `refresh` не затирает несохранённых правок и даёт последнее зафиксированное
-    # значение. Нужен именно `refresh`: `session.get(..., with_for_update=True)`
-    # для уже загруженного объекта атрибуты не обновляет.
-    await session.refresh(employee, with_for_update=True)
     previous = {name: getattr(employee, name) for name in BALANCE_RECALCULATION_FIELDS}
     _apply_card_fields(employee, payload)
 
@@ -445,6 +468,7 @@ async def update_employee(
             exc, personnel_number=payload.personnel_number, email=payload.email
         ) from exc
 
+    log_access_change(actor_account_id, account, access_fields)
     await session.refresh(employee)
     return employee
 
@@ -527,20 +551,39 @@ async def deactivate_employee(
     employee_id: int,
     payload: EmployeeDeactivate,
     *,
-    actor_account_id: int,
+    actor: Account,
 ) -> Employee:
     """T-M1-12, `FR-EMP-004`. Критерий отказа при активных зависимостях —
     `_require_no_active_dependents`. В той же транзакции пишется отметка фиксации остатка
-    (`FR-EMP-004/5`, `T-M1-37`) от имени `actor_account_id`."""
+    (`FR-EMP-004/5`, `T-M1-37`) от имени `actor`. Кого вправе уволить `actor` -
+    `access_rights.require_deactivation` (`FR-EMP-004/12`)."""
     employee = await session.get(Employee, employee_id)
     if employee is None:
         raise EmployeeNotFoundError(f"Сотрудник {employee_id} не найден")
-    if employee.employment_status == "terminated":
-        raise ValueError(f"Сотрудник {employee_id} уже уволен")
 
     account = await get_account_by_employee_id(session, employee.id)
     if account is None:
         raise ValueError(f"У сотрудника {employee_id} нет привязанной учётной записи")
+
+    # PR #139 review, verification item 4: same write skew PR #138 closed
+    # for manager_id cycles, on a different pair of paths. Under READ
+    # COMMITTED, a concurrent PUT assigning employee.id as someone's
+    # manager_id reads "employee is active" before this transaction's
+    # commit, while this transaction's dependents check reads "no active
+    # reports yet" before that PUT's commit — both pass, leaving a
+    # terminated employee with an active direct report. Taking the same
+    # lock update_employee's manager-assignment path already takes,
+    # BEFORE the dependents check, serializes the two: whichever commits
+    # first is seen by the other. То же и с двумя администраторами, которые
+    # увольняют друг друга (`T-M1-68`).
+    await lock_management_chain(session)
+    await _lock_account(session, account)
+    await require_deactivation(session, actor, account)
+    # Статус читается ПОД замком: из двух параллельных деактиваций вторая иначе записала бы
+    # вторую отметку фиксации (`T-M1-37`).
+    await session.refresh(employee)
+    if employee.employment_status == "terminated":
+        raise ValueError(f"Сотрудник {employee_id} уже уволен")
 
     # FR-EMP-004/3: раньше даты приёма - отказ; позже бизнес-дня и давняя дата после
     # приёма допустимы (решение заказчика, `requirements.md` раздел 13 п. 42). Проверка здесь,
@@ -555,22 +598,6 @@ async def deactivate_employee(
             f"({employee.hire_date.strftime('%d.%m.%Y')})."
         )
 
-    # PR #139 review, verification item 4: same write skew PR #138 closed
-    # for manager_id cycles, on a different pair of paths. Under READ
-    # COMMITTED, a concurrent PUT assigning employee.id as someone's
-    # manager_id reads "employee is active" before this transaction's
-    # commit, while this transaction's dependents check reads "no active
-    # reports yet" before that PUT's commit — both pass, leaving a
-    # terminated employee with an active direct report. Taking the same
-    # lock update_employee's manager-assignment path already takes,
-    # BEFORE the dependents check, serializes the two: whichever commits
-    # first is seen by the other.
-    await lock_management_chain(session)
-    # Статус перечитывается ПОД замком: две параллельные деактивации обе проходят проверку выше
-    # по своему снимку, и без этого вторая записала бы вторую отметку фиксации (`T-M1-37`).
-    await session.refresh(employee)
-    if employee.employment_status == "terminated":
-        raise ValueError(f"Сотрудник {employee_id} уже уволен")
     await _require_no_active_dependents(session, employee)
 
     employee.employment_status = "terminated"
@@ -585,7 +612,7 @@ async def deactivate_employee(
         session,
         employee_id=employee.id,
         termination_date=payload.termination_date,
-        actor_account_id=actor_account_id,
+        actor_account_id=actor.id,
     )
 
     await session.commit()

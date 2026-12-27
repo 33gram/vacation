@@ -3,7 +3,8 @@
 Критерии - `FR-REQ-003` (`requirements.md` v1.53, раздел 13 п. 51 - решение заказчика от
 16.12.2026), `plan.md` §4 v1.47: по случаю на каждый критерий и каждый отказ. Права: сотрудник,
 чьё отсутствие, и HR-администратор; руководитель не отзывает. Переход `approved` -> `superseded`
-вызывает `T-M3-22`; здесь он проверяется напрямую (эндпоинта согласования ещё нет).
+вызывает `T-M3-22`; здесь он проверяется напрямую, а через `/approve` -
+`test_decide_leave_request.py`.
 """
 
 from __future__ import annotations
@@ -91,7 +92,7 @@ async def _approved(
     session, ctx: Ctx, kind, *, start: datetime.date = START
 ) -> LeaveRequest:
     request = await _pending(session, ctx, kind, start=start)
-    request.status = "approved"  # переход пишет T-M3-22; эндпоинта ещё нет
+    request.status = "approved"  # переход пишет `requests/decision.py`
     await session.flush()
     return request
 

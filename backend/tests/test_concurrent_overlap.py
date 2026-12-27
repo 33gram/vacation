@@ -17,8 +17,8 @@
   и проходит (известная граница, `plan.md` §4 v1.58);
 - подача руководителя и подача его подчинённого: вторая ждёт (шаг согласования ссылается на строку
   руководителя) и проходит, взаимной блокировки нет.
-ГРАНИЦА: если первой прошла ПОДАЧА, увольнение проходит следом - заявок оно не проверяет
-(`T-M3-22`)."""
+ГРАНИЦА: если первой прошла ПОДАЧА, увольнение проходит следом - заявок оно не проверяет;
+согласовать такую заявку не даст п. 69 (`T-M3-22`, `test_concurrent_decision.py`)."""
 
 from __future__ import annotations
 
@@ -168,8 +168,8 @@ class World:
             )
 
 
-@pytest.fixture
-async def world():
+@pytest.fixture(name="world")
+async def world_fixture():
     engine = create_async_engine(
         get_settings().database_url, pool_size=PARTICIPANTS, max_overflow=0
     )

@@ -57,12 +57,14 @@ _EXEMPT: dict[str, str] = {
     "POST /api/leave-requests payload.trip_destination": _BY_CLEAN_TEXT,
     "POST /api/leave-requests payload.trip_purpose": _BY_CLEAN_TEXT,
     "POST /api/leave-requests payload.document_number": _BY_CLEAN_TEXT,
+    "POST /api/leave-requests/{request_id}/approve payload.comment": _BY_CLEAN_TEXT,
+    "POST /api/leave-requests/{request_id}/reject payload.comment": _BY_CLEAN_TEXT,
 }
 
 # ИЗМЕРЕНО: сколько строковых и числовых полей нашёл обход. Сверяется точно: меньше - сторож ослеп
 # или поле убрано, больше - поле добавлено; число правится осознанно.
-_TEXT_FIELDS = 40
-_NUMBER_FIELDS = 30
+_TEXT_FIELDS = 42
+_NUMBER_FIELDS = 34
 
 
 @dataclass(frozen=True)

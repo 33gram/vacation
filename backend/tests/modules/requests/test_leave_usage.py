@@ -12,7 +12,7 @@ import random
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from app.models.account import Account
 from app.models.approval_step import ApprovalStep
@@ -185,6 +185,17 @@ async def case(db_session) -> Case:
     return await _case(db_session, kind)
 
 
+async def _main_kind_case(session, hired: datetime.date) -> Case:
+    """Основной вид с настоящим начислением: сотрудник и карточка появились в день `hired`."""
+    await load_calendar(session)
+    case = await _case(session, await kind_by_code(session, "annual_paid"))
+    employee = await session.get_one(Employee, case.ctx.employee_id)
+    employee.hire_date = hired
+    employee.created_at = datetime.datetime(hired.year, hired.month, hired.day, tzinfo=datetime.UTC)
+    await session.flush()
+    return case
+
+
 # --- списание -------------------------------------------------------------------------------------
 
 
@@ -203,7 +214,9 @@ async def test_the_days_are_charged_on_approval_not_on_the_first_day(case) -> No
     assert (event.quantity, event.entry_date, event.leave_request_id) == (-14, TODAY, request.id)
     assert (event.working_year_start, event.working_year_end) == (D(2026, 1, 1), D(2027, 1, 1))
     assert event.actor_account_id == case.ctx.hr_account_id  # кто закрыл последний шаг
-    assert event.reason == "Согласовано отсутствие 01.12.2026 - 14.12.2026"
+    assert event.reason == (
+        "Согласовано отсутствие 01.12.2026 - 14.12.2026; рабочий год с 01.01.2026"
+    )
 
 
 async def test_an_intermediate_step_charges_nothing(case) -> None:
@@ -250,6 +263,55 @@ async def test_the_earliest_working_year_goes_first(case, given, days, charged) 
     request = await case.leave(days)
 
     assert await case.charged(request) == {y: Decimal(q) for y, q in charged.items()}
+
+
+async def test_the_overrun_goes_to_the_year_of_the_approval_not_of_the_leave(case) -> None:
+    """`FR-BAL-005/2`: отпуск начнётся в следующем рабочем году, а превышение - в нынешнем."""
+    request = await case.leave(14, D(2027, 2, 1))
+
+    assert await case.charged(request) == {2026: -14}
+
+
+async def test_the_end_of_the_year_is_taken_from_the_journal(case) -> None:
+    """У неосновного вида рабочий год мог остаться от прежней даты приёма: его границы называет
+    журнал, а не нынешняя карточка."""
+    employee = await case.session.get_one(Employee, case.ctx.employee_id)
+    employee.hire_date = D(2020, 3, 1)
+    await case.session.flush()
+    await adjust_balance(
+        case.session,
+        employee_id=employee.id,
+        leave_type_id=case.kind.id,
+        working_year_start=D(2025, 3, 1),
+        working_year_end=D(2026, 3, 1),
+        quantity=Decimal(14),
+        reason="остаток для теста",
+        actor_account_id=case.ctx.hr_account_id,
+        entry_date=D(2026, 1, 2),
+    )
+    employee.hire_date = D(2020, 1, 1)
+    await case.session.flush()
+
+    await case.leave(14)
+
+    [event] = await case.entries()
+    assert (event.working_year_start, event.working_year_end) == (D(2025, 3, 1), D(2026, 3, 1))
+
+
+async def test_a_backdated_leave_is_charged_by_the_accrual_of_the_approval_day(
+    db_session, monkeypatch
+) -> None:
+    """Отпуск с 10.11.2026 согласован 15.01.2027: первый рабочий год к этому дню начислен целиком
+    (28), а на начало отпуска было 25,67. Остаток читается на день согласования."""
+    case = await _main_kind_case(db_session, D(2025, 12, 1))
+    _clock(monkeypatch, D(2026, 11, 12))
+    request = await case.submit(28, D(2026, 11, 10))
+    assert await case.total() == Decimal("25.67")
+    _clock(monkeypatch, D(2027, 1, 15))
+
+    await case.approve(request)
+
+    assert await case.charged(request) == {2025: -28}
 
 
 async def test_a_year_brought_to_zero_is_skipped(case) -> None:
@@ -424,9 +486,16 @@ async def test_a_cancellation_returns_every_year_exactly(case) -> None:
         (2022, 5), (2025, 3), (2026, 6),
     ]
     assert {e.leave_request_id for e in returned} == {request.id}
-    assert {e.reason for e in returned} == {
-        "Согласована отмена отсутствия 01.12.2026 - 14.12.2026, возвращено 16.11.2026"
-    }
+    # Строки одного отпуска различает рабочий год.
+    assert [e.reason for e in returned] == [
+        "Согласована отмена отсутствия 01.12.2026 - 14.12.2026, возвращено 16.11.2026; "
+        f"рабочий год с 01.01.{year}"
+        for year in (2022, 2025, 2026)
+    ]
+    assert [e.reason for e in await case.entries()] == [
+        f"Согласовано отсутствие 01.12.2026 - 14.12.2026; рабочий год с 01.01.{year}"
+        for year in (2022, 2025, 2026)
+    ]
     assert {e.actor_account_id for e in returned} == {case.ctx.hr_account_id}
     assert await case.entries(USAGE, cancellation) == []
 
@@ -459,7 +528,8 @@ async def test_a_shorter_transfer_leaves_the_difference_in_the_latest_years(case
     returned = await case.entries(USAGE_REVERSAL, request)
     assert [e.quantity for e in returned] == [10, 4]
     assert returned[0].reason == (
-        "Согласован перенос отсутствия 01.12.2026 - 14.12.2026, возвращено 16.11.2026"
+        "Согласован перенос отсутствия 01.12.2026 - 14.12.2026, возвращено 16.11.2026; "
+        "рабочий год с 01.01.2025"
     )
 
 
@@ -569,6 +639,25 @@ async def test_the_shown_years_absorb_the_minus(case, recorded, shown, netted) -
     assert await case.years() == recorded
 
 
+async def test_all_the_years_are_read_by_one_query(case) -> None:
+    """Ревью PR #221, находка 6: запросы по отдельным годам показали бы перенос, согласованный
+    между ними, наполовину; резерв этого не прикрывает, перенос его не держит."""
+    await case.give(y2024=8, y2025=8, y2026=8)
+    connection = await case.session.connection()
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *rest) -> None:
+        statements.append(statement)
+
+    event.listen(connection.sync_connection, "before_cursor_execute", record)
+    try:
+        assert await case.total() == 24
+    finally:
+        event.remove(connection.sync_connection, "before_cursor_execute", record)
+
+    assert len(statements) == 1
+
+
 async def test_the_charge_does_not_look_at_the_shown_years(case) -> None:
     """П. 79 и п. 83: показано 2026: 0, а списание берёт записанные дни 2026 года."""
     await case.give(y2025=-14, y2026=14)
@@ -576,17 +665,6 @@ async def test_the_charge_does_not_look_at_the_shown_years(case) -> None:
     request = await case.leave(7)
 
     assert await case.charged(request) == {2026: -7}
-
-
-async def _main_kind_case(session, hired: datetime.date) -> Case:
-    """Основной вид с настоящим начислением: сотрудник и карточка появились в день `hired`."""
-    await load_calendar(session)
-    case = await _case(session, await kind_by_code(session, "annual_paid"))
-    employee = await session.get_one(Employee, case.ctx.employee_id)
-    employee.hire_date = hired
-    employee.created_at = datetime.datetime(hired.year, hired.month, hired.day, tzinfo=datetime.UTC)
-    await session.flush()
-    return case
 
 
 async def _read(case: Case, api_client, as_of: datetime.date | None = None) -> dict:
@@ -662,7 +740,7 @@ async def test_the_returned_days_are_in_the_balance_on_the_last_day(
         (USAGE, CHARGED, -14),
         (USAGE_REVERSAL, CHARGED, 14),
     ]
-    assert history[-1].reason.endswith(f", возвращено {today:%d.%m.%Y}")
+    assert f", возвращено {today:%d.%m.%Y}; " in history[-1].reason
 
 
 async def test_a_leave_moved_before_a_backdated_dismissal_keeps_the_days(case, monkeypatch) -> None:
@@ -723,6 +801,25 @@ async def test_a_leave_approved_after_the_dismissal_reduces_the_final_balance(
     assert await case.charged(request) == {2026: -14}
     assert [e.entry_date for e in await case.entries()] == [START]
     assert await case.total(last_day) == -4
+
+
+async def test_a_dismissed_employee_is_not_charged_in_a_year_they_did_not_have(
+    db_session, monkeypatch
+) -> None:
+    """Начисление 2027 года записано до увольнения задним числом (20.12.2026). Остаток уволенного
+    читается на дату увольнения, поэтому списание целиком в 2026 году."""
+    case = await _main_kind_case(db_session, D(2026, 1, 1))
+    request = await case.submit(30, D(2026, 11, 17))
+    _clock(monkeypatch, D(2027, 2, 15))
+    await accrue_before_read(
+        db_session, employee_id=case.ctx.employee_id, as_of=D(2027, 2, 15)
+    )
+    assert (await case.years())[2027] > 0
+    await case.fire(D(2026, 12, 20))
+
+    await case.approve(request)
+
+    assert await case.charged(request) == {2026: -30}
 
 
 # --- смена даты приёма ----------------------------------------------------------------------------
@@ -852,66 +949,95 @@ async def test_the_journal_agrees_with_the_requests(case, monkeypatch, seed) -> 
 # --- согласованные отсутствия уволенного (п. 81) --------------------------------------------------
 
 
-async def test_a_dismissal_names_the_absences_to_cancel(case, api_client, monkeypatch) -> None:
-    """`FR-EMP-004/13`: оба ответа называют одно и то же, а после согласованной отмены - ничего.
-    Отпуск, кончившийся в день увольнения, и заявка на согласовании не названы."""
-    await case.give(y2026=40)
-    ended = await case.leave(10, D(2026, 11, 2))  # по 11.11
-    left = await case.leave(14)
-    await case.submit(7, START + 40 * DAY)
-    own = await case.session.get_one(Employee, case.ctx.employee_id)
-    unpaid = LeaveRequest(
-        employee_id=own.id,
-        leave_type_id=(await kind_by_code(case.session, "unpaid")).id,
-        start_date=START + 60 * DAY,
-        end_date=START + 60 * DAY,
-        quantity=Decimal(1),
+async def _approved(case: Case, code: str, start: datetime.date, days: int = 1) -> LeaveRequest:
+    """Согласованное отсутствие вида без остатка, мимо согласования."""
+    request = LeaveRequest(
+        employee_id=case.ctx.employee_id,
+        leave_type_id=(await kind_by_code(case.session, code)).id,
+        start_date=start,
+        end_date=start + (days - 1) * DAY,
+        quantity=Decimal(days),
         status="approved",
         created_by_account_id=case.ctx.hr_account_id,
     )
-    case.session.add(unpaid)
+    case.session.add(request)
+    await case.session.flush()
+    return request
+
+
+async def test_a_dismissal_names_the_absences_to_cancel(case, api_client, monkeypatch) -> None:
+    """`FR-EMP-004/13`: оба ответа называют одно и то же, а после согласованной отмены - ничего.
+    Отпуск, кончившийся в день увольнения, больничный (п. 82) и заявка на согласовании не названы.
+    Количество - из заявки: в отпуске 15 дат и 14 дней, 1 января праздник."""
+    await case.give(y2026=40)
+    ended = await case.leave(10, D(2026, 11, 2))  # по 11.11
+    left = await case.leave(14, D(2026, 12, 28))
+    await case.submit(7, START + 90 * DAY)
+    await _approved(case, "sick", D(2026, 11, 12), 10)
+    unpaid = await _approved(case, "unpaid", START + 60 * DAY)
+    employee_id = case.ctx.employee_id
     await case.session.commit()
     headers = bearer_header(await case.actor())
 
-    async def named() -> list[tuple]:
-        response = await api_client.get(f"/api/employees/{own.id}/balances", headers=headers)
+    async def named() -> list[dict]:
+        response = await api_client.get(f"/api/employees/{employee_id}/balances", headers=headers)
         assert response.status_code == 200, response.text
-        return [tuple(item.values()) for item in response.json()["absences_after_termination"]]
+        return response.json()["absences_after_termination"]
 
     assert await named() == []  # не уволен
     response = await api_client.post(
-        f"/api/employees/{own.id}/deactivate",
+        f"/api/employees/{employee_id}/deactivate",
         json={"termination_date": "2026-11-11"},
         headers=headers,
     )
 
     assert response.status_code == 200, response.text
-    dismissed = [tuple(item.values()) for item in response.json()["absences_after_termination"]]
-    name = case.kind.name
+    dismissed = response.json()["absences_after_termination"]
     # Списание датировано 16.11 - позже увольнения: в остаток на 11.11 оно не вошло.
+    common = {"unit": "calendar_days", "charged": False, "adjust_used_part": False}
     assert dismissed == [
-        (left.id, name, "2026-12-01", "2026-12-14", False),
-        (unpaid.id, "Отпуск без сохранения заработной платы", "2027-01-30", "2027-01-30", False),
+        {
+            "request_id": left.id,
+            "leave_type_name": case.kind.name,
+            "start_date": "2026-12-28",
+            "end_date": "2027-01-11",
+            "quantity": "14.00",
+            **common,
+        },
+        {
+            "request_id": unpaid.id,
+            "leave_type_name": "Отпуск без сохранения заработной платы",
+            "start_date": "2027-01-30",
+            "end_date": "2027-01-30",
+            "quantity": "1.00",
+            **common,
+        },
     ]
     assert await named() == dismissed
 
     cancellation = await case.cancel(left)
     assert len(await named()) == 2  # отмена только подана
     await case.approve(cancellation)
-    assert [item[0] for item in await named()] == [unpaid.id]
+    assert [item["request_id"] for item in await named()] == [unpaid.id]
     assert ended.status == "approved"
 
 
-async def test_an_absence_charged_by_the_last_day_is_named_as_charged(case, api_client) -> None:
+@pytest.mark.parametrize(
+    ("start", "adjust"),
+    [(TODAY - 7 * DAY, True), (TODAY, True), (TODAY + DAY, False)],
+    ids=["идёт", "начался в день увольнения", "целиком после"],
+)
+async def test_only_a_started_absence_needs_an_adjustment(case, api_client, start, adjust) -> None:
+    """`FR-EMP-004/13`: отпуск, который ИДЁТ в день увольнения, назван и списан; отмена вернёт и
+    использованные дни. У целиком будущего использованной части нет."""
     await case.give(y2026=28)
-    request = await case.leave(14)
+    request = await case.leave(14, start)
+    unpaid = await _approved(case, "unpaid", TODAY - 9 * DAY, 60)  # остатка не трогает
     await case.fire(TODAY)
-    await case.session.commit()
 
-    response = await api_client.get(
-        f"/api/employees/{case.ctx.employee_id}/balances",
-        headers=bearer_header(await case.actor()),
-    )
+    block = await _read(case, api_client)
 
-    [absence] = response.json()["absences_after_termination"]
-    assert (absence["request_id"], absence["charged"]) == (request.id, True)
+    named = {a["request_id"]: a for a in block["response"]["absences_after_termination"]}
+    assert set(named) == {request.id, unpaid.id}
+    assert (named[request.id]["charged"], named[request.id]["adjust_used_part"]) == (True, adjust)
+    assert (named[unpaid.id]["charged"], named[unpaid.id]["adjust_used_part"]) == (False, False)

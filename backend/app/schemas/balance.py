@@ -81,13 +81,22 @@ class LeaveTypeBalanceOut(BaseModel):
 
 
 class AbsenceAfterTermination(BaseModel):
-    """Согласованное отсутствие, которое заканчивается позже даты увольнения и не отменено."""
+    """Согласованное отсутствие, которое заканчивается позже даты увольнения и не отменено. Кроме
+    больничного (`requirements.md` §13 п. 82)."""
 
     request_id: int
     leave_type_name: str
     start_date: datetime.date
     end_date: datetime.date
+    quantity: Decimal  # дни или часы заявки: дат в ней может быть больше (праздники)
+    unit: Unit
     charged: bool = Field(description="Списано ли с остатка на дату увольнения.")
+    adjust_used_part: bool = Field(
+        description=(
+            "Списано и началось не позже даты увольнения: отмена вернёт и использованные дни, их "
+            "вносит корректировка."
+        )
+    )
 
 
 class EmployeeBalancesOut(BaseModel):

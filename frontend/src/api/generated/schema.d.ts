@@ -529,7 +529,8 @@ export interface components {
     schemas: {
         /**
          * AbsenceAfterTermination
-         * @description Согласованное отсутствие, которое заканчивается позже даты увольнения и не отменено.
+         * @description Согласованное отсутствие, которое заканчивается позже даты увольнения и не отменено. Кроме
+         *     больничного (`requirements.md` §13 п. 82).
          */
         AbsenceAfterTermination: {
             /** Request Id */
@@ -546,11 +547,23 @@ export interface components {
              * Format: date
              */
             end_date: string;
+            /** Quantity */
+            quantity: string;
+            /**
+             * Unit
+             * @enum {string}
+             */
+            unit: "calendar_days" | "working_days" | "hours";
             /**
              * Charged
              * @description Списано ли с остатка на дату увольнения.
              */
             charged: boolean;
+            /**
+             * Adjust Used Part
+             * @description Списано и началось не позже даты увольнения: отмена вернёт и использованные дни, их вносит корректировка.
+             */
+            adjust_used_part: boolean;
         };
         /**
          * AccrualYearOut

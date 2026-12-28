@@ -42,8 +42,12 @@ const LEFT_LEAVE = {
   leave_type_name: "Ежегодный оплачиваемый",
   start_date: "2026-06-10",
   end_date: "2026-06-23",
+  quantity: "13.00",
+  unit: "calendar_days",
   charged: true,
+  adjust_used_part: true,
 };
+const ADJUST = "; отмена вернёт и дни, использованные до увольнения: внесите их корректировкой остатка";
 
 describe("employee card (T-M1-19, FR-EMP-001)", () => {
   it("shows the department NAME and manager's full name, not raw ids", async () => {
@@ -817,7 +821,11 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
     mockCard({
       status: 200,
       body: balances({
-        absences_after_termination: [LEFT_LEAVE, { ...LEFT_LEAVE, request_id: 6, charged: false }],
+        absences_after_termination: [
+          LEFT_LEAVE,
+          { ...LEFT_LEAVE, request_id: 6, adjust_used_part: false },
+          { ...LEFT_LEAVE, request_id: 7, charged: false, adjust_used_part: false },
+        ],
       }),
     });
     renderApp("/employees/2");
@@ -825,10 +833,10 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
 
     expect(await section.findByText(LEFT_TITLE)).toBeInTheDocument();
     expect(section.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      "Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026: списано с остатка на дату увольнения",
-      "Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026: с остатка на дату увольнения не списано",
+      `Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026, 13 кал. дн.: списано с остатка на дату увольнения${ADJUST}`,
+      "Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026, 13 кал. дн.: списано с остатка на дату увольнения",
+      "Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026, 13 кал. дн.: с остатка на дату увольнения не списано",
     ]);
-    expect(section.getByText(/использованную часть внесите корректировкой/)).toBeInTheDocument();
   });
 
   it("names them even when the card has no kinds with a balance", async () => {
@@ -983,7 +991,7 @@ describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
 
     const strip = (await screen.findByText(LEFT_TITLE)).closest<HTMLElement>('[role="alert"]')!;
     expect(within(strip).getByRole("listitem")).toHaveTextContent(
-      "Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026: списано с остатка на дату увольнения",
+      `Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026, 13 кал. дн.: списано с остатка на дату увольнения${ADJUST}`,
     );
     await userEvent.setup().click(within(strip).getByRole("button"));
     await waitFor(() => expect(screen.queryByText(LEFT_TITLE)).not.toBeInTheDocument());

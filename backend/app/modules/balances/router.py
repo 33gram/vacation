@@ -164,6 +164,15 @@ async def get_employee_balances(
         .all()
     )
 
+    # Резерв читается РАНЬШЕ остатка: замка здесь нет, и согласование может пройти между чтениями.
+    # Тогда дни на мгновение видны и в резерве, и в списании; при обратном порядке их не было бы
+    # нигде, и ответ показал бы их свободными (ревью PR #221; `plan.md` §4, «Списание и возврат
+    # дней», (9)).
+    reserved = {
+        leave_type.id: await reserved_quantity(session, employee_id, leave_type.id)
+        for leave_type in leave_types
+    }
+
     # Рабочий год даты от вида отпуска не зависит. Чистая функция, а не
     # `get_working_year`: сотрудник уже загружен, лишний запрос не нужен (в `POST` берётся
     # `get_working_year`, она оборачивает эту же функцию).
@@ -219,9 +228,7 @@ async def get_employee_balances(
                 total_balance=shown.total,
                 netted_between_years=shown.netted,
                 forecast_accrual=added,
-                reserved_by_requests=await reserved_quantity(
-                    session, employee_id, leave_type.id
-                ),
+                reserved_by_requests=reserved[leave_type.id],
                 history=[
                     BalanceEntryOut(
                         id=e.id,

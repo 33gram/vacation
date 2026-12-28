@@ -4,7 +4,8 @@ T-M2-08, `FR-BAL-001`, `FR-BAL-002`, `FR-BAL-004`).
 Остаток — СУММА `quantity` событий журнала `leave_balance_entries`
 (`plan.md` §4); агрегирующей таблицы нет.
 
-ЕДИНСТВЕННОЕ МЕСТО ВЫЧИСЛЕНИЯ ОСТАТКА — `get_balance` ниже. Начисление
+ЕДИНСТВЕННОЕ МЕСТО ВЫЧИСЛЕНИЯ ОСТАТКА — `get_balances_by_working_year` ниже
+(`get_balance` и `get_total_balance` берут числа у неё). Начисление
 (`T-M2-05`), перерасчёт (`T-M2-07`), эндпоинты (`T-M2-11`), отчёты
 (`T-M6-03`) и списание по заявке (`record_usage`) получают остаток только
 через неё и свои события пишут только через функции этого модуля, а не
@@ -36,7 +37,7 @@ API (`router.py`), функции этого модуля её не ограни
 уменьшение накопленного — это `recalculation`, `T-M2-07`). Поэтому повторный
 вызов на ту же дату ничего не пишет, а вызов на более позднюю — только новые шаги.
 Сумма уже начисленного — это не остаток (остаток включает списания и корректировки)
-и ему не конкурент: единственное место вычисления остатка по-прежнему `get_balance`.
+и ему не конкурент: единственное место вычисления остатка по-прежнему одно.
 
 НАЧАЛЬНЫЙ ОСТАТОК (`FR-BAL-001/4`, `T-M1-36`). Рабочий год, за который занесён
 `initial_import`, закрыт для начисления ДО даты остатка: шаги с датой не позже неё
@@ -203,16 +204,9 @@ async def get_balance(
     позже этой даты. ГРАНИЦА: функция отражает ЗАПИСАННЫЕ события и не
     придумывает начисление, которого в журнале нет; остаток на дату в будущем
     без начисления сам не растёт. Кому нужна свежая цифра на дату, сначала
-    вызывает `accrue_leave` на эту дату."""
-    query = select(func.coalesce(func.sum(LeaveBalanceEntry.quantity), 0)).where(
-        LeaveBalanceEntry.employee_id == employee_id,
-        LeaveBalanceEntry.leave_type_id == leave_type_id,
-        LeaveBalanceEntry.working_year_start == working_year_start,
-    )
-    if as_of is not None:
-        query = query.where(LeaveBalanceEntry.entry_date <= as_of)
-    result = await session.execute(query)
-    return Decimal(result.scalar_one())
+    вызывает `accrue_leave` на эту дату. Сумму считает `get_balances_by_working_year`."""
+    by_year = await get_balances_by_working_year(session, employee_id, leave_type_id, as_of=as_of)
+    return by_year.get(working_year_start, Decimal(0))
 
 
 async def get_balances_by_working_year(
@@ -223,23 +217,20 @@ async def get_balances_by_working_year(
     as_of: datetime.date | None = None,
 ) -> dict[datetime.date, Decimal]:
     """Остаток по каждому рабочему году, в котором есть события (начало года
-    -> остаток). Каждое число даёт `get_balance`, своей суммы здесь нет."""
+    -> остаток), по возрастанию. ОДИН запрос на все годы: согласование, прошедшее между запросами по
+    отдельным годам, показало бы один год до него, а другой после (ревью PR #221)."""
     query = (
-        select(LeaveBalanceEntry.working_year_start)
+        select(LeaveBalanceEntry.working_year_start, func.sum(LeaveBalanceEntry.quantity))
         .where(
             LeaveBalanceEntry.employee_id == employee_id,
             LeaveBalanceEntry.leave_type_id == leave_type_id,
         )
-        .distinct()
+        .group_by(LeaveBalanceEntry.working_year_start)
         .order_by(LeaveBalanceEntry.working_year_start)
     )
     if as_of is not None:
         query = query.where(LeaveBalanceEntry.entry_date <= as_of)
-    starts = list((await session.execute(query)).scalars())
-    return {
-        start: await get_balance(session, employee_id, leave_type_id, start, as_of=as_of)
-        for start in starts
-    }
+    return {start: Decimal(total) for start, total in await session.execute(query)}
 
 
 @dataclass(frozen=True)
@@ -580,7 +571,9 @@ async def record_usage(
             quantity=-days,
             # Дни заняты сразу, а отсутствие задним числом - со своего начала.
             entry_date=min(today, start_date),
-            reason=f"Согласовано отсутствие {_period(start_date, end_date)}",
+            reason=(
+                f"Согласовано отсутствие {_period(start_date, end_date)}; {_year_label(year_start)}"
+            ),
             actor_account_id=actor_account_id,
             leave_request_id=leave_request_id,
         )
@@ -631,7 +624,8 @@ async def record_usage_reversal(
             quantity=-usage.quantity,
             entry_date=usage.entry_date,
             reason=(
-                f"{action} отсутствия {_period(start_date, end_date)}, возвращено {today:%d.%m.%Y}"
+                f"{action} отсутствия {_period(start_date, end_date)}, возвращено "
+                f"{today:%d.%m.%Y}; {_year_label(usage.working_year_start)}"
             ),
             actor_account_id=actor_account_id,
             leave_request_id=leave_request_id,
@@ -643,6 +637,11 @@ async def record_usage_reversal(
 
 def _period(start_date: datetime.date, end_date: datetime.date) -> str:
     return f"{start_date:%d.%m.%Y} - {end_date:%d.%m.%Y}"
+
+
+def _year_label(year_start: datetime.date) -> str:
+    """Отпуск, списанный с двух рабочих годов, - две строки истории: различает их год."""
+    return f"рабочий год с {year_start:%d.%m.%Y}"
 
 
 async def _working_year_ends(

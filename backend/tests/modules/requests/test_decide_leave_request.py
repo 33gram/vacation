@@ -699,7 +699,9 @@ async def test_an_approved_request_reduces_the_balance_at_once(world) -> None:
     [block] = [b for b in response.json()["balances"] if b["leave_type_id"] == kind.id]
     assert (float(block["reserved_by_requests"]), float(block["total_balance"])) == (0, 0)
     [event] = [e for e in block["history"] if e["entry_type"] == "usage"]
-    assert event["reason"] == f"Согласовано отсутствие {START:%d.%m.%Y} - {END:%d.%m.%Y}"
+    assert event["reason"] == (
+        f"Согласовано отсутствие {START:%d.%m.%Y} - {END:%d.%m.%Y}; рабочий год с 01.01.2026"
+    )
     assert (await world.submit(target="ctx", code=kind.code, start=END + DAY)).status_code == 409
 
 

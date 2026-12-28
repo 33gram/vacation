@@ -9,6 +9,8 @@
 - согласование и корректировка, в обоих порядках: списание видит закоммиченную корректировку;
 - согласование и чтение остатка: чтение (оно догоняет начисление под тем же замком) ждёт и отдаёт
   остаток после списания;
+- согласование, прошедшее целиком МЕЖДУ чтениями ответа остатка (замка у них нет): дни видны хотя
+  бы в одном из двух чисел, резерве или списании, поэтому свободными не показаны;
 - согласование и увольнение, в обоих порядках: списание попадает в остаток на дату увольнения.
 
 Вид - отгул в часах: остаток по нему ведётся, а календарь для подачи не нужен."""
@@ -23,6 +25,7 @@ from sqlalchemy import select
 from app.models.account import Account
 from app.models.leave_balance_entry import USAGE, LeaveBalanceEntry
 from app.models.leave_type import LeaveType
+from app.modules.balances import router as balances_router
 from app.modules.balances.accrual import add_years, working_year_containing
 from app.modules.balances.service import accrue_before_read, adjust_balance, get_total_balance
 from app.modules.requests.service import create_leave_request
@@ -161,6 +164,43 @@ async def test_an_approval_waits_for_the_reading(world, hours) -> None:
     await world.race(hours.read, await hours.on_the_last_step(world.free))
 
     assert (hours.seen, await hours.charged()) == (10, [(hours.this_year, -8)])
+
+
+async def test_an_approval_between_the_reads_never_shows_the_days_as_free(
+    world, hours, monkeypatch
+) -> None:
+    """Ревью PR #221, находка 6. Согласование коммитится сразу после ПЕРВОГО из двух чтений, резерва
+    или остатка, какое бы ни шло первым."""
+    await _commit(world, hours.adjust(hours.this_year, 10))
+    approve = await hours.on_the_last_step(world.free)
+    approved = []
+
+    def then_approve(name):
+        read = getattr(balances_router, name)
+
+        async def wrapped(session, employee_id, leave_type_id, **kwargs):
+            result = await read(session, employee_id, leave_type_id, **kwargs)
+            if leave_type_id == hours.kind_id and not approved:
+                approved.append(name)
+                await _commit(world, approve)
+            return result
+
+        monkeypatch.setattr(balances_router, name, wrapped)
+
+    then_approve("reserved_quantity")
+    then_approve("get_display_balances")
+    async with world.factory() as session:
+        answer = await balances_router.get_employee_balances(
+            world.employee_id,
+            as_of=None,
+            session=session,
+            account=await session.get_one(Account, world.hr_id),
+        )
+
+    [block] = [b for b in answer.balances if b.leave_type_id == hours.kind_id]
+    assert len(approved) == 1
+    assert block.total_balance - block.reserved_by_requests <= 2  # 10 часов, 8 из них заняты
+    assert (block.total_balance, block.reserved_by_requests) == (2, 8)  # на мгновение - дважды
 
 
 @pytest.mark.parametrize("first", ["approval", "termination"])

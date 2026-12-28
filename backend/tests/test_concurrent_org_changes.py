@@ -50,9 +50,9 @@ from app.schemas.department import DepartmentUpdate
 from app.schemas.employee import EmployeeDeactivate, EmployeeUpdate
 from tests.business_day import seeded_business_today
 
-# `update_employee` требует автора только для пересчёта остатка при смене даты
-# приёма (T-M2-07); эти тесты дату не меняют, автор не используется.
-_UNUSED_ACTOR = Account(id=0, login="unused", auth_type="local", role="hr_admin")
+# Автор правки: у него читаются роль (`T-M1-68`) и `id` (пересчёт остатка, `T-M2-07`), в базе такой
+# записи нет. Доступ и дату приёма эти тесты не меняют, поэтому хватает роли, вправе править.
+_HR_ACTOR = Account(id=0, login="hr-actor", auth_type="local", role="hr_admin")
 
 
 @asynccontextmanager
@@ -85,7 +85,7 @@ async def _run_racing_pair(coro_a: Awaitable, coro_b: Awaitable) -> list:
 
 async def _make_actor(session: AsyncSession, marker: str) -> Account:
     """Настоящий автор для деактивации: она пишет отметку фиксации от имени `actor`
-    (`T-M1-37`), и `_UNUSED_ACTOR` не прошёл бы внешний ключ."""
+    (`T-M1-37`), и `_HR_ACTOR` не прошёл бы внешний ключ."""
     actor = Account(login=f"race-actor-{marker}", auth_type="local", role="hr_admin")
     session.add(actor)
     await session.flush()
@@ -221,10 +221,10 @@ async def test_concurrent_employee_manager_swap_rejects_one_and_avoids_cycle() -
 
             results = await _run_racing_pair(
                 employee_service.update_employee(
-                    session_1, employee_a_id, payload_1, actor=_UNUSED_ACTOR
+                    session_1, employee_a_id, payload_1, actor=_HR_ACTOR
                 ),
                 employee_service.update_employee(
-                    session_2, employee_b_id, payload_2, actor=_UNUSED_ACTOR
+                    session_2, employee_b_id, payload_2, actor=_HR_ACTOR
                 ),
             )
 
@@ -334,7 +334,7 @@ async def test_concurrent_deactivate_and_assign_subordinate_never_leaves_bad_sta
                     session_1, employee_a_id, deactivate_payload, actor=actor
                 ),
                 employee_service.update_employee(
-                    session_2, employee_b_id, assign_payload, actor=_UNUSED_ACTOR
+                    session_2, employee_b_id, assign_payload, actor=_HR_ACTOR
                 ),
             )
 

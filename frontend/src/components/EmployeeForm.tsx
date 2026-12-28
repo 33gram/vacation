@@ -82,8 +82,8 @@ export function EmployeeForm({
     currentAuthType === "local" && (mode === "create" || initialValues?.auth_type !== "local");
 
   // Право менять доступ решает сервер (`FR-EMP-001/8`), здесь только его признак. Значения
-  // недоступных полей форма всё равно отправляет: `PUT` заменяет карточку целиком. Правила для них
-  // сняты: ошибку в поле, которое нельзя исправить, показывать незачем.
+  // недоступных полей форма всё равно отправляет: `PUT` заменяет карточку целиком. Правило
+  // e-mail снято: ошибку в поле, которое нельзя исправить, показывать незачем.
   const accessReadOnly = mode === "edit" && initialValues?.can_change_access === false;
   const accessHint = accessReadOnly ? ACCESS_READ_ONLY_HINT : undefined;
 

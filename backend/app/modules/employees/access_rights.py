@@ -78,16 +78,27 @@ def require_access_change(actor: Account, account: Account, fields: list[str]) -
 def log_access_change(
     actor_id: int, account: Account, fields: list[str], *, refused: bool = False
 ) -> None:
-    """Одна запись на действие с записью повышенных прав, до `audit_log` (`T-M6-02`). Только
-    идентификаторы и имена полей: значений, ФИО и паролей здесь быть не должно (`NFR-SEC-002`)."""
-    if fields and account.role != ORDINARY:
+    if fields:
+        _log(actor_id, account, f"access change (fields={','.join(fields)})", refused)
+
+
+def log_dismissal(actor_id: int, account: Account, *, refused: bool = False) -> None:
+    _log(actor_id, account, "dismissal", refused)
+
+
+def _log(actor_id: int, account: Account, action: str, refused: bool) -> None:
+    """Журнал сервера до `audit_log` (`T-M6-02`): одна запись на смену способа входа, пароля или
+    e-mail, на увольнение и на отказ в них по праву или по правилу последнего администратора, только
+    у записи повышенных прав. Прочие отказы (занятый e-mail, дата, подчинённые) и отказ роутера по
+    роли сюда не пишутся. Значений, ФИО и паролей здесь быть не должно (`NFR-SEC-002`)."""
+    if account.role != ORDINARY:
         logger.log(
             logging.WARNING if refused else logging.INFO,
-            "Privileged account access change %s: actor_account_id=%d account_id=%d fields=%s",
+            "Privileged account %s %s: actor_account_id=%d account_id=%d",
+            action,
             "refused" if refused else "done",
             actor_id,
             account.id,
-            ",".join(fields),
         )
 
 
@@ -95,19 +106,28 @@ async def require_deactivation(session: AsyncSession, actor: Account, account: A
     """Зовётся под `lock_management_chain`: его берёт каждая деактивация, поэтому два администратора
     не уволят друг друга одновременно."""
     if not may_deactivate(actor, account):
+        log_dismissal(actor.id, account, refused=True)
         raise DeactivationForbiddenError(
             "Системного администратора увольняет только системный администратор."
         )
-    await _require_admins_left(session, account, dismissal=True)
+    try:
+        await _require_admins_left(session, account, dismissal=True)
+    except LastSystemAdminError:
+        log_dismissal(actor.id, account, refused=True)
+        raise
 
 
 async def require_local_admin_left(
-    session: AsyncSession, account: Account, payload: EmployeeUpdate
+    session: AsyncSession, actor: Account, account: Account, payload: EmployeeUpdate
 ) -> None:
     """`FR-AUTH-002/18` для перехода на LDAP. Зовётся под `lock_management_chain`, как и увольнение:
     `update_employee` берёт его при любом `auth_type = ldap`."""
     if account.auth_type == "local" and payload.auth_type == "ldap":
-        await _require_admins_left(session, account, dismissal=False)
+        try:
+            await _require_admins_left(session, account, dismissal=False)
+        except LastSystemAdminError:
+            log_access_change(actor.id, account, ["auth_type"], refused=True)
+            raise
 
 
 async def _require_admins_left(session: AsyncSession, account: Account, *, dismissal: bool) -> None:

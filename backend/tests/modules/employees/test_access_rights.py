@@ -1,21 +1,25 @@
 """Кто меняет доступ чужой учётной записи и кто увольняет (`T-M1-68`; `requirements.md` раздел 13
-п. 73-75). Пути захвата до входа под чужой ролью - `test_account_takeover.py`, действия на двух
+п. 73-76). Пути захвата до входа под чужой ролью - `test_account_takeover.py`, действия на двух
 соединениях - `tests/test_concurrent_account_access.py`."""
 
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import logging
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.security import hash_password
 from app.models.account import Account
 from app.models.employee import Employee
 from app.modules.employees.access_rights import AccessChangeForbiddenError
-from app.modules.employees.employee_service import update_employee
-from app.schemas.employee import EmployeeUpdate
+from app.modules.employees.employee_service import deactivate_employee, update_employee
+from app.modules.employees.unique_violations import UniqueValueConflictError
+from app.schemas.employee import EmployeeDeactivate, EmployeeUpdate
+from tests.fake_integrity_error import fake_integrity_error
 from tests.modules.auth.factories import (
     bearer_header,
     make_account,
@@ -34,7 +38,10 @@ PEOPLE = {  # имя -> роль; «boss» - руководитель «worker»
     "hr2": "hr_admin",
     "accountant": "accountant",
     "sysadmin": "system_admin",
+    "gone_hr": "hr_admin",
+    "gone_admin": "system_admin",
 }
+DISMISSED = ("gone_hr", "gone_admin")
 
 
 @dataclasses.dataclass
@@ -85,9 +92,14 @@ async def world(db_session, api_client) -> World:
             full_name=f"Тест {name}",
             department_id=department.id,
             manager_id=cards["boss"].id if name == "worker" else None,
+            employment_status="terminated" if name in DISMISSED else "active",
         )
         accounts[name] = await make_account(
-            db_session, employee_id=cards[name].id, role=role, password_hash=OLD_HASH
+            db_session,
+            employee_id=cards[name].id,
+            role=role,
+            password_hash=OLD_HASH,
+            is_active=name not in DISMISSED,
         )
     accounts["service"] = await make_account(
         db_session, login="rights-service", role="system_admin", password_hash=OLD_HASH
@@ -105,6 +117,9 @@ BY_HR = {
     "hr2": {"position", "dismiss"},
     "accountant": {"position", "dismiss"},
     "sysadmin": {"position"},
+    # запись уволенного могут включить снова (`T-M1-69`): права на неё те же
+    "gone_hr": {"position", "dismiss"},
+    "gone_admin": {"position"},
 }
 CARDS = tuple(BY_HR)
 TABLE = {
@@ -122,7 +137,8 @@ TABLE = {
 @pytest.mark.parametrize("who", TABLE)
 async def test_fr_auth_002_16_and_emp_004_12_the_table_of_rights(world, who, whose) -> None:
     """`FR-AUTH-002/16`, `FR-EMP-004/12`: кто × чья карточка × действие, через HTTP. Отказ не меняет
-    в базе ничего. Увольнение последним: после него администратор себе уже не ответит."""
+    в базе ничего. Увольнение последним: после него администратор себе уже не ответит. Право раньше,
+    чем «уже уволен»: у кого оно есть, получает 400, остальные 403."""
     allowed = TABLE[who].get(whose, set())
     changes = {
         "position": {"position": "Старший инженер"},
@@ -147,8 +163,9 @@ async def test_fr_auth_002_16_and_emp_004_12_the_table_of_rights(world, who, who
 
     before = await world.stored(whose)
     response = await world.dismiss(who, whose)
-    assert response.status_code == (200 if "dismiss" in allowed else 403), response.text
-    if "dismiss" not in allowed:
+    done = 400 if whose in DISMISSED else 200
+    assert response.status_code == (done if "dismiss" in allowed else 403), response.text
+    if response.status_code != 200:
         assert await world.stored(whose) == before
 
 
@@ -161,7 +178,9 @@ async def test_fr_emp_001_8_the_card_tells_the_viewer_the_same_rights(world, who
     headers, key = bearer_header(world.accounts[who]), world.cards[whose].id
 
     one = await world.client.get(f"/api/employees/{key}", headers=headers)
-    listed = await world.client.get("/api/employees", headers=headers)
+    listed = await world.client.get(
+        "/api/employees", params={"include_terminated": True}, headers=headers
+    )
 
     found = [item for item in listed.json() if item["id"] == key]
     if one.status_code == 403:  # чужая карточка сотруднику и руководителю не видна
@@ -203,6 +222,12 @@ async def test_fr_auth_002_16_another_letter_case_of_the_email_is_a_change(world
     ordinary = await world.put("hr", "worker", email="Rights-Worker@company.local")
 
     assert (refused.status_code, ordinary.status_code) == (403, 200)
+
+
+async def test_fr_auth_002_16_a_space_at_the_edge_of_the_email_is_a_change(world) -> None:
+    refused = await world.put("hr", "hr2", email="rights-hr2@company.local ")
+
+    assert refused.status_code == 403
 
 
 async def test_the_right_is_checked_before_the_other_refusals(world) -> None:
@@ -332,28 +357,98 @@ async def test_fr_auth_002_18_does_not_hold_those_who_are_not_the_local_administ
 # --- журнал сервера -------------------------------------------------------------------------------
 
 
-async def test_fr_auth_002_17_the_log_names_fields_and_never_values(world, caplog) -> None:
+def _journal(caplog) -> list[tuple[str, str]]:
+    return [(r.levelname, r.getMessage()) for r in caplog.records if r.name == LOGGER]
+
+
+PRIVILEGED_CARDS = ("hr2", "accountant", "sysadmin")
+
+
+@pytest.mark.parametrize("whose", PRIVILEGED_CARDS)
+async def test_fr_auth_002_17_the_log_names_fields_and_never_values(world, caplog, whose) -> None:
     """`FR-AUTH-002/17`: одна запись на изменение и на отказ, без e-mail, ФИО и пароля."""
     caplog.set_level(logging.INFO)
-    hr, admin, target = (world.accounts[name].id for name in ("hr", "sysadmin", "hr2"))
-    secrets = ["rights-hr2", "moved@company.local", "Тест hr2", NEW_PASSWORD]
+    hr, admin, target = (world.accounts[name].id for name in ("hr", "service", whose))
+    secrets = [f"rights-{whose}", "moved@company.local", f"Тест {whose}", NEW_PASSWORD]
 
-    await world.put("sysadmin", "hr2", email="moved@company.local", auth_type="ldap")
-    await world.put("sysadmin", "hr2", auth_type="local", new_password=NEW_PASSWORD)
-    await world.put("hr", "hr2", email="rights-hr2b@company.local", new_password=NEW_PASSWORD)
+    await world.put("service", whose, email="moved@company.local", auth_type="ldap")
+    await world.put("service", whose, auth_type="local", new_password=NEW_PASSWORD)
+    await world.put("hr", whose, email="moved2@company.local", new_password=NEW_PASSWORD)
 
-    records = [record for record in caplog.records if record.name == LOGGER]
+    ids = f"actor_account_id={{}} account_id={target}"
     text = "Privileged account access change"
-    assert [(record.levelname, record.getMessage()) for record in records] == [
-        ("INFO", f"{text} done: actor_account_id={admin} account_id={target} "
-                 "fields=email,auth_type"),
-        ("INFO", f"{text} done: actor_account_id={admin} account_id={target} "
-                 "fields=auth_type,new_password"),
-        ("WARNING", f"{text} refused: actor_account_id={hr} account_id={target} "
-                    "fields=email,new_password"),
+    assert _journal(caplog) == [
+        ("INFO", f"{text} (fields=email,auth_type) done: {ids.format(admin)}"),
+        ("INFO", f"{text} (fields=auth_type,new_password) done: {ids.format(admin)}"),
+        ("WARNING", f"{text} (fields=email,new_password) refused: {ids.format(hr)}"),
     ]
     for secret in secrets:
         assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("whose", PRIVILEGED_CARDS)
+async def test_fr_auth_002_17_a_dismissal_is_in_the_log(world, caplog, whose) -> None:
+    """Увольнение и отказ в нём: право (403) - только у администратора, последний (409) - ниже."""
+    caplog.set_level(logging.INFO)
+    hr, admin, target = (world.accounts[name].id for name in ("hr", "service", whose))
+    expected = []
+    if whose == "sysadmin":
+        await world.dismiss("hr", whose)
+        expected.append(("WARNING", "refused", hr))
+
+    await world.dismiss("service", whose)
+    expected.append(("INFO", "done", admin))
+    await world.dismiss("service", whose)  # «уже уволен» - не отказ в праве, записи нет
+
+    assert _journal(caplog) == [
+        (level, f"Privileged account dismissal {outcome}: actor_account_id={actor} "
+                f"account_id={target}")
+        for level, outcome, actor in expected
+    ]
+    assert f"rights-{whose}" not in caplog.text and f"Тест {whose}" not in caplog.text
+
+
+async def test_fr_auth_002_17_the_refusals_to_the_last_administrator_are_in_the_log(
+    world, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    world.accounts["service"].is_active = False
+    await world.session.commit()
+    own = world.accounts["sysadmin"].id
+
+    await world.dismiss("sysadmin", "sysadmin")
+    await world.put("sysadmin", "sysadmin", auth_type="ldap")
+
+    tail = f"refused: actor_account_id={own} account_id={own}"
+    assert _journal(caplog) == [
+        ("WARNING", f"Privileged account dismissal {tail}"),
+        ("WARNING", f"Privileged account access change (fields=auth_type) {tail}"),
+    ]
+
+
+@pytest.mark.parametrize("action", ["edit", "dismiss"])
+async def test_a_refused_commit_leaves_no_done_in_the_log(
+    world, caplog, monkeypatch, action
+) -> None:
+    """Отказывает сам `commit`: изменения нет, и записи о нём тоже."""
+    caplog.set_level(logging.INFO)
+    session, target = world.session, world.cards["hr2"].id
+    actor = world.accounts["service"]
+    edit = EmployeeUpdate(**world.body("hr2", email="moved@company.local"))
+    dismissal = EmployeeDeactivate(termination_date=datetime.date(2026, 12, 1))
+
+    async def refuse() -> None:
+        raise fake_integrity_error("ix_employees_email_lower")
+
+    monkeypatch.setattr(session, "commit", refuse)
+
+    with pytest.raises((UniqueValueConflictError, IntegrityError)):
+        if action == "edit":
+            await update_employee(session, target, edit, actor=actor)
+        else:
+            await deactivate_employee(session, target, dismissal, actor=actor)
+
+    assert _journal(caplog) == []
 
 
 async def test_the_log_is_silent_where_nothing_privileged_changed(world, caplog) -> None:
@@ -361,8 +456,10 @@ async def test_the_log_is_silent_where_nothing_privileged_changed(world, caplog)
 
     same = await world.put("hr", "hr2", position="Ведущий специалист")
     ordinary = await world.put("hr", "worker", email="rights-w2@company.local")
+    dismissed = await world.dismiss("hr", "worker")
     # право есть, но запрос отклонён дальше: изменения не было, записи о нём тоже
     taken = await world.put("sysadmin", "hr2", email="rights-hr@company.local")
 
-    assert (same.status_code, ordinary.status_code, taken.status_code) == (200, 200, 409)
-    assert [record for record in caplog.records if record.name == LOGGER] == []
+    statuses = [r.status_code for r in (same, ordinary, dismissed, taken)]
+    assert statuses == [200, 200, 200, 409]
+    assert _journal(caplog) == []

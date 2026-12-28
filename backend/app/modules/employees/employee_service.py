@@ -34,6 +34,7 @@ from app.modules.business_rules.service import PASSWORD_MIN_LENGTH, get_int
 from app.modules.employees.access_rights import (
     changed_access_fields,
     log_access_change,
+    log_dismissal,
     may_change_access,
     may_deactivate,
     require_access_change,
@@ -421,7 +422,7 @@ async def update_employee(
     await session.refresh(employee, with_for_update=True)
     access_fields = changed_access_fields(employee, account, payload)
     require_access_change(actor, account, access_fields)
-    await require_local_admin_left(session, account, payload)
+    await require_local_admin_left(session, actor, account, payload)
     actor_account_id = actor.id
 
     # `FR-EMP-004/3`, второй путь к инварианту «дата увольнения не раньше даты приёма» (ревью
@@ -624,13 +625,15 @@ async def deactivate_employee(
     # `employees.employment_status` явно, а не по выводу из него на
     # каждой проверке.
     account.is_active = False
+    actor_account_id = actor.id
     await record_termination_closeout(
         session,
         employee_id=employee.id,
         termination_date=payload.termination_date,
-        actor_account_id=actor.id,
+        actor_account_id=actor_account_id,
     )
 
     await session.commit()
+    log_dismissal(actor_account_id, account)
     await session.refresh(employee)
     return employee

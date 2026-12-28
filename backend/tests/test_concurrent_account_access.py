@@ -6,7 +6,8 @@
 - два администратора с локальным входом переходят на LDAP, или один переходит, а другого увольняют:
   второй видит, что локальный вход остался только у него (`FR-AUTH-002/18`);
 - HR отправил карточку с прежними значениями, а e-mail, способ входа или роль за это время сменили:
-  сравнение и роль берутся под замком, поэтому старый e-mail не возвращается как «прежний»."""
+  сравнение и роль берутся под замком, поэтому старый e-mail не возвращается как «прежний»;
+- правка без руководителя и увольнение: порядок замков, роль под замком, режим замка."""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import datetime
 import uuid
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
@@ -23,7 +24,13 @@ from app.models.account import Account
 from app.models.department import Department
 from app.models.employee import Employee
 from app.models.leave_balance_entry import LeaveBalanceEntry
-from app.modules.employees.access_rights import AccessChangeForbiddenError, LastSystemAdminError
+from app.modules.balances.service import record_termination_closeout
+from app.modules.employees import employee_service
+from app.modules.employees.access_rights import (
+    AccessChangeForbiddenError,
+    DeactivationForbiddenError,
+    LastSystemAdminError,
+)
 from app.modules.employees.employee_service import deactivate_employee, update_employee
 from app.schemas.employee import EmployeeDeactivate, EmployeeUpdate
 from tests.modules.employees.test_account_takeover import card
@@ -175,20 +182,24 @@ async def test_two_local_administrators_do_not_leave_together(world, order) -> N
         await world.race(first, second)
 
 
-@pytest.mark.parametrize("changed", ["email", "role"])
+@pytest.mark.parametrize("changed", ["email", "auth_type", "role"])
 async def test_the_values_are_compared_under_the_lock(world, changed) -> None:
-    """HR прислал e-mail, который был прежним, когда он открыл карточку; либо меняет e-mail
-    сотрудника, которого тем временем сделали бухгалтером."""
+    """HR прислал e-mail или способ входа, которые были прежними, когда он открыл карточку; либо
+    меняет e-mail сотрудника, которого тем временем сделали бухгалтером."""
     holder, account = world.cards["target"], world.accounts["target"]
     new_email = f"access-new-{world.marker}@company.local"
     stale = EmployeeUpdate(**card(holder, account))
+    field = "auth_type" if changed == "auth_type" else "email"
     if changed == "role":
         stale = stale.model_copy(update={"email": new_email})
 
     async def by_admin(session) -> None:
         if changed == "email":
             (await session.get_one(Employee, holder.id)).email = new_email
-        (await session.get_one(Account, account.id)).role = "accountant"
+        stored_account = await session.get_one(Account, account.id)
+        stored_account.role = "accountant"
+        if changed == "auth_type":
+            stored_account.auth_type = "local"
 
     async def by_hr(session) -> None:
         # обе строки уже прочитаны до замка, как у запроса, начатого раньше
@@ -196,9 +207,85 @@ async def test_the_values_are_compared_under_the_lock(world, changed) -> None:
         actor = await session.get_one(Account, world.accounts["hr"].id)
         await update_employee(session, holder.id, stale, actor=actor)
 
-    with pytest.raises(AccessChangeForbiddenError, match="^email: "):
+    with pytest.raises(AccessChangeForbiddenError, match=f"^{field}: "):
         await world.race(by_admin, by_hr)
 
     async with world.factory() as session:
         stored = (await session.get_one(Employee, holder.id)).email
+        way_in = (await session.get_one(Account, account.id)).auth_type
     assert stored == (new_email if changed == "email" else holder.email)
+    assert way_in == ("local" if changed == "auth_type" else "ldap")
+
+
+async def test_an_edit_without_a_manager_and_a_dismissal_do_not_deadlock(
+    world, monkeypatch
+) -> None:
+    """Локальная карточка без руководителя: правка цепочку не берёт, и порядок «запись ->
+    сотрудник» - единственное, что разводит её с увольнением. Увольнение останавливается, взяв
+    запись; правка встаёт на НЕЁ, не держа строки сотрудника, и увольнение дописывает своё. При
+    обратном порядке в правке база ответила бы взаимной блокировкой; без замка записи в увольнении
+    правка никого бы не ждала."""
+    await world.change("target", auth_type="local")
+    holder, account = world.cards["target"], world.accounts["target"]
+    edit = EmployeeUpdate(**card(holder, account, position="Старший инженер"))
+    b_pid: asyncio.Future = asyncio.get_running_loop().create_future()
+    tasks: list[asyncio.Task] = []
+
+    async def by_hr() -> None:
+        async with world.factory() as session:
+            b_pid.set_result(await _backend_pid(session))
+            actor = await session.get_one(Account, world.accounts["hr"].id)
+            await update_employee(session, holder.id, edit, actor=actor)
+
+    original = employee_service.require_deactivation
+
+    async def paused(session, actor, target) -> None:
+        await original(session, actor, target)
+        tasks.append(asyncio.create_task(by_hr()))
+        a_pid = await _backend_pid(session)
+        await _wait_until_blocked_by(world.factory, tasks[0], b_pid, a_pid)
+
+    monkeypatch.setattr(employee_service, "require_deactivation", paused)
+    try:
+        async with world.factory() as session:
+            await world.dismiss("admin", "target")(session)
+        await asyncio.wait_for(asyncio.shield(tasks[0]), timeout=10)
+    finally:
+        for task in tasks:
+            await _finish(task)
+
+    async with world.factory() as session:
+        stored = await session.get_one(Employee, holder.id)
+    assert (stored.employment_status, stored.position) == ("terminated", "Старший инженер")
+
+
+async def test_a_dismissal_reads_the_role_under_the_lock(world) -> None:
+    """Сотрудника сделали администратором, пока запрос HR на увольнение ждал его запись."""
+
+    async def promote(session) -> None:
+        (await session.get_one(Account, world.accounts["target"].id)).role = "system_admin"
+
+    with pytest.raises(DeactivationForbiddenError):
+        await world.race(promote, world.dismiss("hr", "target"))
+
+
+async def test_the_lock_of_the_account_does_not_hold_what_refers_to_it(world) -> None:
+    """`FOR NO KEY UPDATE`: пока карточку HR правят, событие остатка, где он автор, пишется."""
+    holder, account = world.cards["hr"], world.accounts["hr"]
+    edit = EmployeeUpdate(**card(holder, account, position="Старший HR"))
+
+    async with world.factory() as a, world.factory() as b:
+        commit, a.commit = a.commit, a.flush  # держим замок
+        await update_employee(
+            a, holder.id, edit, actor=await a.get_one(Account, world.accounts["admin"].id)
+        )
+        await b.execute(text("SET LOCAL lock_timeout = '2s'"))
+        await record_termination_closeout(
+            b,
+            employee_id=world.cards["target"].id,
+            termination_date=datetime.date(2026, 6, 1),
+            actor_account_id=account.id,
+        )
+        await b.flush()
+        await b.rollback()
+        await commit()

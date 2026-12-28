@@ -23,10 +23,12 @@ from app.modules.balances.service import (
     BalanceConflictError,
     accrue_before_read,
     adjust_balance,
+    count_entries_after_date,
     forecast_accrual,
     get_balances_by_working_year,
     get_total_balance,
     import_initial_balance,
+    list_entries,
     recalculate_balance,
     record_usage,
 )
@@ -421,7 +423,9 @@ async def test_a_cancellation_returns_every_year_exactly(case) -> None:
         (2022, 5), (2025, 3), (2026, 6),
     ]
     assert {e.leave_request_id for e in returned} == {request.id}
-    assert {e.reason for e in returned} == {"Согласована отмена отсутствия 01.12.2026 - 14.12.2026"}
+    assert {e.reason for e in returned} == {
+        "Согласована отмена отсутствия 01.12.2026 - 14.12.2026, возвращено 16.11.2026"
+    }
     assert {e.actor_account_id for e in returned} == {case.ctx.hr_account_id}
     assert await case.entries(USAGE, cancellation) == []
 
@@ -453,7 +457,9 @@ async def test_a_shorter_transfer_leaves_the_difference_in_the_latest_years(case
     assert await case.years() == {2025: 0, 2026: 8}
     returned = await case.entries(USAGE_REVERSAL, request)
     assert [e.quantity for e in returned] == [10, 4]
-    assert returned[0].reason == "Согласован перенос отсутствия 01.12.2026 - 14.12.2026"
+    assert returned[0].reason == (
+        "Согласован перенос отсутствия 01.12.2026 - 14.12.2026, возвращено 16.11.2026"
+    )
 
 
 async def test_a_transfer_of_a_transfer_and_its_cancellation(case) -> None:
@@ -531,47 +537,80 @@ async def test_a_failure_of_the_journal_undoes_the_approval(case, monkeypatch, b
 # --- уволенный (п. 69, п. 80) ---------------------------------------------------------------------
 
 
-async def test_the_days_of_a_dismissed_employee_return_on_the_last_day(case, monkeypatch) -> None:
-    """`FR-BAL-005/5`: списано 16.11, уволен 20.11, отменено 25.11."""
+CHARGED = D(2026, 11, 2)
+RETURNED = D(2026, 11, 10)
+FIRED = D(2026, 11, 20)
+
+
+@pytest.mark.parametrize("last_day", [D(2026, 10, 30), CHARGED, D(2026, 11, 6), D(2026, 11, 16)])
+@pytest.mark.parametrize("cancelled_first", [True, False], ids=["отмена", "увольнение"])
+async def test_the_returned_days_are_in_the_balance_on_the_last_day(
+    case, monkeypatch, last_day, cancelled_first
+) -> None:
+    """`FR-BAL-005/5`, п. 80: списано 02.11, увольнение оформлено 20.11 любой датой. Отменённый
+    отпуск остатка на неё не меняет, в каком бы порядке ни шли отмена и увольнение; пара датирована
+    одним днём, в истории возврат после списания, день возврата назван в причине."""
     await case.give(y2026=28)
+    _clock(monkeypatch, CHARGED)
     request = await case.leave(14)
-    last_day = D(2026, 11, 20)
-    await case.fire(last_day)
-    _clock(monkeypatch, D(2026, 11, 25))
-    cancellation = await case.cancel(request)
-    assert await case.total(last_day) == 14
-
-    await case.approve(cancellation)
-
-    assert await case.total(last_day) == 28
-    assert [e.entry_date for e in await case.entries(USAGE_REVERSAL)] == [last_day]
-
-
-async def test_a_return_never_precedes_its_charge(case, monkeypatch) -> None:
-    """П. 80, уточнение: списано 16.11, уволен позже, но датой 10.11 - остаток на неё списания не
-    содержит, и возврат не прибавляет к нему лишнего."""
-    await case.give(y2026=28)
-    request = await case.leave(14)
-    last_day = D(2026, 11, 10)
-    _clock(monkeypatch, D(2026, 11, 25))
-    await case.fire(last_day)
-    assert await case.total(last_day) == 28
+    _clock(monkeypatch, RETURNED if cancelled_first else FIRED)
+    if not cancelled_first:
+        await case.fire(last_day)
+        assert await case.total(last_day) == (14 if last_day >= CHARGED else 28)
+    today = business_day.utcnow().date()
 
     await case.approve(await case.cancel(request))
+    await case.fire(last_day)
 
-    assert (await case.total(last_day), await case.total()) == (28, 28)
-    assert [e.entry_date for e in await case.entries(USAGE_REVERSAL)] == [TODAY]
+    assert await case.total(last_day) == 28
+    history = await list_entries(case.session, case.ctx.employee_id, case.kind.id)
+    assert [(e.entry_type, e.entry_date, e.quantity) for e in history[1:]] == [
+        (USAGE, CHARGED, -14),
+        (USAGE_REVERSAL, CHARGED, 14),
+    ]
+    assert history[-1].reason.endswith(f", возвращено {today:%d.%m.%Y}")
 
 
-async def test_a_dismissal_in_the_future_returns_the_days_today(case) -> None:
+async def test_a_leave_moved_before_a_backdated_dismissal_keeps_the_days(case, monkeypatch) -> None:
+    """Ревью PR #221, случай А: списано 02.11, перенесено 10.11, уволен 20.11 датой 06.11. Перенос
+    списан позже увольнения, поэтому до отмены и после неё остаток одинаков."""
     await case.give(y2026=28)
-    request = await case.leave(14)
-    await case.fire(D(2026, 12, 31))
+    _clock(monkeypatch, CHARGED)
+    request = await case.leave(14, D(2026, 12, 7))
+    _clock(monkeypatch, RETURNED)
+    transfer = await case.approve(await case.transfer(request, D(2027, 1, 18), 14))
+    _clock(monkeypatch, FIRED)
+    last_day = D(2026, 11, 6)
+    await case.fire(last_day)
+    assert await case.total(last_day) == 28
 
-    await case.approve(await case.cancel(request))
+    await case.approve(await case.cancel(transfer))
 
-    assert [e.entry_date for e in await case.entries(USAGE_REVERSAL)] == [TODAY]
-    assert await case.total(TODAY) == 28
+    assert await case.total(last_day) == 28
+
+
+@pytest.mark.parametrize("start", [D(2026, 11, 3), D(2026, 11, 14), D(2026, 12, 10)])
+@pytest.mark.parametrize("last_day", [D(2026, 10, 30), D(2026, 11, 6), TODAY])
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_an_uncounted_event_never_needs_an_adjustment(
+    case, monkeypatch, start, last_day, cancelled
+) -> None:
+    """`FR-EMP-004/11`: счётчик молчит о списаниях и возвратах. Если такое событие позже даты
+    увольнения, отпуск целиком после неё, и остаток на неё такой, будто его не было."""
+    await case.give(y2026=28)
+    request = await case.leave(7, start)
+    if cancelled:
+        await case.approve(await case.cancel(request))
+    _clock(monkeypatch, D(2026, 12, 21))
+    await case.fire(last_day)
+
+    late = [e for kind in (USAGE, USAGE_REVERSAL)
+            for e in await case.entries(kind) if e.entry_date > last_day]
+
+    assert await count_entries_after_date(case.session, case.ctx.employee_id, last_day) == 0
+    assert bool(late) is (start > last_day and last_day < TODAY)
+    if late:
+        assert await case.total(last_day) == 28
 
 
 async def test_a_leave_approved_after_the_dismissal_reduces_the_final_balance(
@@ -634,17 +673,21 @@ async def test_a_new_hire_date_is_refused_while_the_journal_has_a_usage(
 
 
 @pytest.mark.parametrize("seed", range(12))
-async def test_the_journal_agrees_with_the_requests(case, seed) -> None:
+async def test_the_journal_agrees_with_the_requests(case, monkeypatch, seed) -> None:
     """Случайная последовательность действий. После каждого: остаток = выданное минус дни
-    действующих согласованных отсутствий; у заявки сумма списаний и возвратов - минус её дни, пока
+    действующих согласованных отсутствий, на КАЖДУЮ дату (отсутствие занимает дни с более ранней из
+    дат - согласования и начала, отменённое не занимает никогда, `FR-BAL-005/3`, `/5`), поэтому и на
+    любую дату увольнения задним числом; у заявки сумма списаний и возвратов - минус её дни, пока
     она согласована, и ноль в остальных случаях. Отказы (занятые даты, неподходящее состояние)
     допустимы и ничего не меняют."""
-    rng = random.Random(seed)
+    rng, clock = random.Random(seed), random.Random(1000 + seed)
     given = {"y2024": rng.randint(-5, 10), "y2025": rng.randint(0, 20), "y2026": rng.randint(0, 28)}
     given = {year: quantity for year, quantity in given.items() if quantity}
     await case.give(**given)
     requests: list[LeaveRequest] = []
     done: set[str] = set()
+    occupied_since: dict[int, datetime.date] = {}
+    today = TODAY
 
     async def act(name: str, chosen: LeaveRequest | None) -> None:
         start = START + rng.randint(0, 150) * DAY
@@ -670,6 +713,8 @@ async def test_the_journal_agrees_with_the_requests(case, seed) -> None:
             )
 
     for _ in range(40):
+        today += clock.randint(0, 2) * DAY
+        _clock(monkeypatch, today)
         name = rng.choice(["submit", "approve", "approve", "reject", "cancel", "transfer"])
         if not requests and name != "submit":
             continue
@@ -692,10 +737,20 @@ async def test_the_journal_agrees_with_the_requests(case, seed) -> None:
                       for e in await case.entries(kind, request)]
             active = request.is_absence and request.status == "approved"
             expected = request.quantity if active else 0
+            if active:
+                occupied_since.setdefault(request.id, min(today, request.start_date))
             assert sum(e.quantity for e in events) == -expected, (name, request.id, request.status)
             taken += expected
         assert await case.total() == sum(given.values()) - taken
     assert {"submit", "approve", "cancel"} <= done  # не выродилась в одни отказы
+    for offset in range((today - TODAY).days + 20):
+        day = TODAY - 10 * DAY + offset * DAY
+        taken = sum(
+            r.quantity
+            for r in requests
+            if r.is_absence and r.status == "approved" and occupied_since[r.id] <= day
+        )
+        assert await case.total(day) == sum(given.values()) - taken, day
 
 
 

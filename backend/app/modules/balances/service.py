@@ -133,6 +133,12 @@ ALREADY_ACCRUED_ENTRY_TYPES = (ACCRUAL, RECALCULATION)
 # автор (HR, поменявший дату приёма), но величину он не выбирал - её вывела арифметика.
 AUTOMATIC_ENTRY_TYPES = (ACCRUAL, RECALCULATION)
 
+# События, о которых предупреждение об увольнении молчит (`count_entries_after_date`): кроме
+# автоматических, списание и возврат по заявке. Списание датировано не позже начала отсутствия, а
+# возврат - днём списания, поэтому позже даты увольнения они только у отсутствия, которое целиком
+# после неё: остаток без них верен, а корректировка сделала бы его неверным (ревью PR #221).
+NOT_REPORTED_AFTER_TERMINATION = (*AUTOMATIC_ENTRY_TYPES, USAGE, USAGE_REVERSAL)
+
 # Как отказ в смене даты приёма называет события, которые ей мешают.
 _BLOCKING_NAMES = {
     USAGE: "списание по заявке",
@@ -552,8 +558,10 @@ async def record_usage_reversal(
     вида не читаются. Списаний нет (вид без остатка, заявка согласована до `0018`) - ничего.
     `start_date`, `end_date` - даты исходной, для причины. Замок и `flush` - как у `record_usage`.
 
-    Дата - бизнес-день, у уволенного не позже даты увольнения, но не раньше даты списания: иначе при
-    увольнении задним числом остаток на дату увольнения получил бы дни, которых не терял."""
+    Дата - ТА ЖЕ, что у списания: на любую дату пара даёт ноль, поэтому остаток на дату увольнения
+    не зависит от того, отменили отпуск до увольнения задним числом или после. ЦЕНА: остаток на
+    прошлую дату показывает отменённый отпуск так, будто его не было (как зеркало пересчёта,
+    `T-M2-32`); день возврата называет причина."""
     charged = list(
         await session.scalars(
             select(LeaveBalanceEntry)
@@ -566,12 +574,7 @@ async def record_usage_reversal(
     )
     if not charged:
         return
-    day = await business_today(session)
-    last_day = await session.scalar(
-        select(Employee.termination_date).where(Employee.id == charged[0].employee_id)
-    )
-    if last_day is not None:
-        day = min(day, last_day)
+    today = await business_today(session)
     action = "Согласован перенос" if transferred else "Согласована отмена"
     session.add_all(
         LeaveBalanceEntry(
@@ -581,8 +584,10 @@ async def record_usage_reversal(
             working_year_end=usage.working_year_end,
             entry_type=USAGE_REVERSAL,
             quantity=-usage.quantity,
-            entry_date=max(day, usage.entry_date),
-            reason=f"{action} отсутствия {_period(start_date, end_date)}",
+            entry_date=usage.entry_date,
+            reason=(
+                f"{action} отсутствия {_period(start_date, end_date)}, возвращено {today:%d.%m.%Y}"
+            ),
             actor_account_id=actor_account_id,
             leave_request_id=leave_request_id,
         )
@@ -681,10 +686,10 @@ async def count_entries_after_date(
 ) -> int:
     """Сколько событий журнала сотрудника (по ЛЮБОМУ виду отпуска) датировано ПОЗЖЕ `after`
     (`FR-EMP-004/11`, `T-M1-37`, раздел 13 п. 46): `after` - дата увольнения, эти события в
-    остаток на неё не входят. СОБЫТИЯ АВТОМАТИЧЕСКОГО НАЧИСЛЕНИЯ (`AUTOMATIC_ENTRY_TYPES`) НЕ
-    СЧИТАЮТСЯ: решение заказчика, доведённое измерением (ниже). ОДНА функция для двух мест, где
-    это видно, - ответа деактивации и ответа остатка уволенного; слой `employees` журнала не
-    читает (сторож журнала).
+    остаток на неё не входят. СОБЫТИЯ АВТОМАТИЧЕСКОГО НАЧИСЛЕНИЯ, СПИСАНИЯ И ВОЗВРАТЫ
+    (`NOT_REPORTED_AFTER_TERMINATION`) НЕ СЧИТАЮТСЯ: решение заказчика, доведённое измерением. ОДНА
+    функция для двух мест, где это видно, - ответа деактивации и ответа остатка уволенного; слой
+    `employees` журнала не читает (сторож журнала).
 
     ИЗМЕРЕНО (`test_termination_closeout.py`), какие типы там возможны. Начисление УВОЛЕННОМУ
     за дату увольнения не идёт (`min(as_of, termination_date)`), но пока сотрудник работал,
@@ -694,9 +699,9 @@ async def count_entries_after_date(
     также `manual_adjustment` (корректировка работающего, датированная бизнес-днём),
     `initial_import` (дата импорта - бизнес-день), `usage` и `usage_reversal` (отпуск согласован
     или отменён позже даты увольнения, оформленного задним числом); `termination_closeout`
-    датирован ровно датой увольнения, не позже. Списание и его возврат, оба позже даты, - ДВА
-    события, хотя в сумме дают ноль. Считаются все, кроме автоматических: `accrual` и
-    `recalculation` исключены (раздел 13 п. 46), иначе
+    датирован ровно датой увольнения, не позже. Считаются корректировка и начальный остаток.
+    `usage` и `usage_reversal` исключены, потому что действий не требуют (довод - у константы);
+    `accrual` и `recalculation` - (раздел 13 п. 46), потому что иначе
     предупреждение срабатывало бы при любом увольнении задним числом, где шаг начисления попал
     в окно между датой и сегодняшним днём, и стало бы рутинным."""
     return int(
@@ -706,7 +711,7 @@ async def count_entries_after_date(
             .where(
                 LeaveBalanceEntry.employee_id == employee_id,
                 LeaveBalanceEntry.entry_date > after,
-                LeaveBalanceEntry.entry_type.not_in(AUTOMATIC_ENTRY_TYPES),
+                LeaveBalanceEntry.entry_type.not_in(NOT_REPORTED_AFTER_TERMINATION),
             )
         )
         or 0

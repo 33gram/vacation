@@ -515,6 +515,36 @@ describe("my leave (T-M2-13, FR-BAL-002)", () => {
   });
 });
 
+describe("the minus of other working years (FR-BAL-002/3, requirements §13 п. 83, ui.md §6)", () => {
+  async function renderWith(overrides: Parameters<typeof leaveTypeBalanceResponse>[0]) {
+    mockBackend({ role: "employee" }, () => ({
+      status: 200,
+      body: balancesResponse([leaveTypeBalanceResponse(overrides)]),
+    }));
+    renderApp("/my-leave");
+    return screen.findByLabelText("Ежегодный оплачиваемый отпуск");
+  }
+
+  it("says how much of the minus the server has taken from the other years", async () => {
+    const block = await renderWith({
+      balance: "14.00",
+      total_balance: "14.00",
+      netted_between_years: "12.50",
+    });
+
+    expect(
+      within(block).getByText("Минус одних рабочих лет вычтен из остатка других: 12,5 кал. дн."),
+    ).toBeInTheDocument();
+    expect(within(block).getAllByText("14 кал. дн.")).toHaveLength(2); // числа - как прислал сервер
+  });
+
+  it.each([["0.00"], [undefined]])("says nothing when the server sent %s", async (netted) => {
+    const block = await renderWith({ netted_between_years: netted as string });
+
+    expect(within(block).queryByText(/Минус одних рабочих лет/)).not.toBeInTheDocument();
+  });
+});
+
 describe("reserved by requests (T-M3-05, requirements §13 п. 50, ui.md §6)", () => {
   const LABEL = "Зарезервировано заявками";
 

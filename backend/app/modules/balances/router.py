@@ -48,8 +48,7 @@ from app.modules.balances.service import (
     count_entries_after_date,
     forecast_accrual,
     get_accrual_years,
-    get_balance,
-    get_total_balance,
+    get_display_balances,
     get_working_year,
     has_termination_closeout,
     list_entries,
@@ -190,22 +189,24 @@ async def get_employee_balances(
 
     out: list[LeaveTypeBalanceOut] = []
     for leave_type in leave_types:
-        balance = (
-            await get_balance(session, employee_id, leave_type.id, year_start, as_of=on_date)
-            if year_start is not None
-            else Decimal(0)
-        )
-        total_balance = await get_total_balance(session, employee_id, leave_type.id, as_of=on_date)
         # `None` - числа ЗАПИСАНЫ: дата не позже бизнес-дня либо по виду начисления нет (оно есть
         # только у основного вида), и вперёд по нему ничего не считалось (PR #201 check, П-1).
         added: Decimal | None = None
+        forecast: dict[datetime.date, Decimal] = {}
         # Прогноз есть только у основного вида: это выбор показа; кому начислять, решает
         # `_require_main_leave_type` в сервисе, здесь второго решения нет.
         if is_forecast and leave_type.code == MAIN_LEAVE_TYPE_CODE:
-            added = sum(forecast_by_year.values(), Decimal(0))
-            total_balance += added
-            if year_start is not None:
-                balance += forecast_by_year.get(year_start, Decimal(0))
+            forecast = forecast_by_year
+            added = sum(forecast.values(), Decimal(0))
+        # Минус одних рабочих лет вычтен из других (`FR-BAL-002/3`); `total` от этого не меняется.
+        shown = await get_display_balances(
+            session,
+            employee_id,
+            leave_type.id,
+            current_year_start=year_start,
+            as_of=on_date,
+            forecast=forecast,
+        )
         out.append(
             LeaveTypeBalanceOut(
                 leave_type_id=leave_type.id,
@@ -214,8 +215,9 @@ async def get_employee_balances(
                 unit=leave_type.unit,
                 working_year_start=year_start,
                 working_year_end=year_end,
-                balance=balance,
-                total_balance=total_balance,
+                balance=shown.by_year.get(year_start, Decimal(0)) if year_start else Decimal(0),
+                total_balance=shown.total,
+                netted_between_years=shown.netted,
                 forecast_accrual=added,
                 reserved_by_requests=await reserved_quantity(
                     session, employee_id, leave_type.id

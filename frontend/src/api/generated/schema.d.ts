@@ -1290,6 +1290,8 @@ export interface components {
             balance: string;
             /** Total Balance */
             total_balance: string;
+            /** Netted Between Years */
+            netted_between_years: string;
             /** Forecast Accrual */
             forecast_accrual: string | null;
             /** Reserved By Requests */

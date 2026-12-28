@@ -26,6 +26,7 @@ from app.modules.balances.service import (
     count_entries_after_date,
     forecast_accrual,
     get_balances_by_working_year,
+    get_display_balances,
     get_total_balance,
     import_initial_balance,
     list_entries,
@@ -532,6 +533,99 @@ async def test_a_failure_of_the_journal_undoes_the_approval(case, monkeypatch, b
     for expired in (request, transfer, case.kind):
         await case.session.refresh(expired)
     assert (request.status, transfer.status, await case.total()) == ("approved", "pending", 14)
+
+
+# --- показ по рабочим годам (п. 83) ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("recorded", "shown", "netted"),
+    [
+        ({2026: 28}, {2026: 28}, 0),
+        ({2025: -14, 2026: 28}, {2025: 0, 2026: 14}, 14),
+        ({2024: 10, 2025: 10, 2026: -14}, {2024: 0, 2025: 6, 2026: 0}, 14),  # с самого раннего
+        ({2023: -3, 2024: 5, 2025: -4, 2026: 6}, {2023: 0, 2024: 0, 2025: 0, 2026: 4}, 7),
+        ({2025: 5, 2026: -14}, {2025: 0, 2026: -9}, 5),
+        ({2024: -5, 2025: 2}, {2024: 0, 2025: 0, 2026: -3}, 2),  # остаток минуса - у текущего
+        ({2025: -14}, {2025: 0, 2026: -14}, 0),
+        ({2026: -14}, {2026: -14}, 0),
+        ({}, {}, 0),
+    ],
+)
+async def test_the_shown_years_absorb_the_minus(case, recorded, shown, netted) -> None:
+    """`FR-BAL-002/3`: сумма по годам та же, журнал не меняется."""
+    await case.give(**{f"y{year}": quantity for year, quantity in recorded.items()})
+
+    result = await get_display_balances(
+        case.session,
+        case.ctx.employee_id,
+        case.kind.id,
+        current_year_start=D(2026, 1, 1),
+        as_of=TODAY,
+    )
+
+    assert {start.year: quantity for start, quantity in result.by_year.items()} == shown
+    assert (result.netted, result.total) == (netted, sum(recorded.values()))
+    assert await case.years() == recorded
+
+
+async def test_the_charge_does_not_look_at_the_shown_years(case) -> None:
+    """П. 79 и п. 83: показано 2026: 0, а списание берёт записанные дни 2026 года."""
+    await case.give(y2025=-14, y2026=14)
+
+    request = await case.leave(7)
+
+    assert await case.charged(request) == {2026: -7}
+
+
+async def _main_kind_case(session, hired: datetime.date) -> Case:
+    """Основной вид с настоящим начислением: сотрудник и карточка появились в день `hired`."""
+    await load_calendar(session)
+    case = await _case(session, await kind_by_code(session, "annual_paid"))
+    employee = await session.get_one(Employee, case.ctx.employee_id)
+    employee.hire_date = hired
+    employee.created_at = datetime.datetime(hired.year, hired.month, hired.day, tzinfo=datetime.UTC)
+    await session.flush()
+    return case
+
+
+async def _read(case: Case, api_client, as_of: datetime.date | None = None) -> dict:
+    """Блок вида из ответа остатка; весь ответ - под ключом `response`."""
+    await case.session.commit()
+    response = await api_client.get(
+        f"/api/employees/{case.ctx.employee_id}/balances",
+        params={} if as_of is None else {"as_of": as_of.isoformat()},
+        headers=bearer_header(await case.actor()),
+    )
+    assert response.status_code == 200, response.text
+    [block] = [b for b in response.json()["balances"] if b["leave_type_id"] == case.kind.id]
+    return {**block, "response": response.json()}
+
+
+async def test_the_next_working_year_is_shown_without_the_minus_of_the_last(
+    db_session, api_client, monkeypatch
+) -> None:
+    """`FR-BAL-002/3`, пример ревью PR #221: приём 01.01.2026, 20.12.2026 согласованы 28 и 14 дней.
+    31.12.2027 записано {2026: -14; 2027: 28}, а человеку доступно 14: столько и показано, и в
+    прогнозе (вычитание после начисления), и когда дата наступила."""
+    case = await _main_kind_case(db_session, D(2026, 1, 1))
+    _clock(monkeypatch, D(2026, 12, 20))
+    await case.leave(28, D(2027, 1, 11))
+    await case.leave(14, D(2027, 3, 15))
+    later = D(2027, 12, 31)
+
+    forecast = await _read(case, api_client, later)
+
+    assert forecast["response"]["is_forecast"] is True
+    numbers = ("balance", "total_balance", "netted_between_years")
+    assert [Decimal(forecast[key]) for key in numbers] == [14, 14, 14]
+
+    _clock(monkeypatch, later)
+    recorded = await _read(case, api_client)
+
+    assert recorded["response"]["is_forecast"] is False
+    assert [Decimal(recorded[key]) for key in numbers] == [14, 14, 14]
+    assert await case.years() == {2026: -14, 2027: 28}
 
 
 # --- уволенный (п. 69, п. 80) ---------------------------------------------------------------------

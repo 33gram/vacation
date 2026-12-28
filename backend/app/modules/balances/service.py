@@ -8,7 +8,8 @@ T-M2-08, `FR-BAL-001`, `FR-BAL-002`, `FR-BAL-004`).
 (`T-M2-05`), перерасчёт (`T-M2-07`), эндпоинты (`T-M2-11`), отчёты
 (`T-M6-03`) и списание по заявке (`record_usage`) получают остаток только
 через неё и свои события пишут только через функции этого модуля, а не
-собственной суммой по таблице и не прямой вставкой. Это свойство проверяет
+собственной суммой по таблице и не прямой вставкой. По рабочим годам экран
+и отчёты показывают его через `get_display_balances` (`FR-BAL-002/3`). Это свойство проверяет
 `tests/modules/balances/test_balance_journal_guard.py` (на таблицу
 ссылается только этот модуль и модель); границы проверки названы там.
 
@@ -307,6 +308,50 @@ async def get_total_balance(
     этой функции."""
     by_year = await get_balances_by_working_year(session, employee_id, leave_type_id, as_of=as_of)
     return sum(by_year.values(), Decimal(0))
+
+
+@dataclass(frozen=True)
+class DisplayBalances:
+    """Остаток по рабочим годам ДЛЯ ПОКАЗА (`FR-BAL-002/3`): начало года -> остаток."""
+
+    by_year: dict[datetime.date, Decimal]
+    netted: Decimal  # сколько минуса одних лет вычтено из других; 0 - вычитать было нечего
+
+    @property
+    def total(self) -> Decimal:
+        return sum(self.by_year.values(), Decimal(0))
+
+
+async def get_display_balances(
+    session: AsyncSession,
+    employee_id: int,
+    leave_type_id: int,
+    *,
+    current_year_start: datetime.date | None,
+    as_of: datetime.date | None = None,
+    forecast: Mapping[datetime.date, Decimal] | None = None,
+) -> DisplayBalances:
+    """Остаток по рабочим годам для экрана и отчётов (`FR-BAL-002/3`, раздел 13 п. 83): сумма
+    минусов вычтена из положительных лет, начиная с самого раннего, погашенный год - 0; непогашенный
+    минус - у `current_year_start` (год даты показа; `None` - дата раньше приёма, тогда у самого
+    раннего года с событиями). Сумма по годам равна `get_total_balance` плюс `forecast`.
+
+    `forecast` (`forecast_accrual().accrued`) прибавляется ДО вычитания. Журнал не меняется.
+    Списание (`record_usage`) этой функции НЕ зовёт: оно идёт по записанному."""
+    by_year = await get_balances_by_working_year(session, employee_id, leave_type_id, as_of=as_of)
+    for year_start, accrued in (forecast or {}).items():
+        by_year[year_start] = by_year.get(year_start, Decimal(0)) + accrued
+    debt = -sum((quantity for quantity in by_year.values() if quantity < 0), Decimal(0))
+    left = debt
+    shown: dict[datetime.date, Decimal] = {}
+    for year_start, quantity in sorted(by_year.items()):
+        taken = min(left, max(quantity, Decimal(0)))
+        shown[year_start] = max(quantity, Decimal(0)) - taken
+        left -= taken
+    if left:
+        holder = current_year_start or min(shown)
+        shown[holder] = shown.get(holder, Decimal(0)) - left
+    return DisplayBalances(by_year=shown, netted=debt - left)
 
 
 async def list_entries(

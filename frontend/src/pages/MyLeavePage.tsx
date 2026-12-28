@@ -13,6 +13,7 @@ import {
   entryTypeLabel,
   formatAmount,
   historyRows,
+  nettedYearsNote,
   type EntryType,
   type HistoryRow,
   type LeaveTypeBalance,
@@ -230,6 +231,7 @@ function LeaveTypeCard({
   // `null` (`!== null`).
   const added = balance.forecast_accrual ?? null;
   const forecast = added !== null;
+  const netted = nettedYearsNote(balance);
   // Зарезервировано заявками (`T-M3-05`, `ui.md` §6): число называет сервер, клиент не считает; от
   // даты показа не зависит и пометки «(прогноз)» не получает. Поля нет (сервер старой версии) -
   // строки нет.
@@ -261,6 +263,9 @@ function LeaveTypeCard({
           </Descriptions.Item>
         )}
       </Descriptions>
+      {netted !== null && (
+        <Typography.Paragraph type="secondary">{netted}</Typography.Paragraph>
+      )}
       <Typography.Title level={5}>
         {forecast && recordedThrough
           ? `История (записано по ${formatDate(recordedThrough)})`

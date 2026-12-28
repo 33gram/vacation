@@ -94,6 +94,17 @@ export function formatAmount(value: string, unit: Unit, options?: { signed?: boo
   return `${formatQuantity(value, options)} ${unitLabel(unit)}`;
 }
 
+/** Пояснение `FR-BAL-002/3` (`ui.md` §6): минус одних рабочих лет сервер уже вычел из остатка
+ * других. Количество называет сервер; `null` - вычитания не было (ноль) или поле не пришло (сервер
+ * старой версии). */
+export function nettedYearsNote(balance: LeaveTypeBalance): string | null {
+  const netted = balance.netted_between_years ?? null;
+  if (netted === null || formatQuantity(netted) === "0") {
+    return null;
+  }
+  return `Минус одних рабочих лет вычтен из остатка других: ${formatAmount(netted, balance.unit)}`;
+}
+
 /** Строка таблицы истории: событие журнала ИЛИ свёрнутые начисления рабочего года
  * (`T-M2-30`, `ui.md` §6). `folded` - признак второго; у него нет причины-события и автора:
  * год может содержать начисления с разными авторами (пересчёт несёт автора), поэтому в «Кто»

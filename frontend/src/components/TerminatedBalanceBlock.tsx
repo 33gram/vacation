@@ -8,6 +8,7 @@ import {
   formatAmount,
   formatQuantity,
   lateEventsWarning,
+  nettedYearsNote,
   type LeaveTypeBalance,
 } from "../entities/balance";
 import { BalancesLoadError, useMyBalancesQuery } from "../entities/useMyBalancesQuery";
@@ -145,6 +146,14 @@ export function TerminatedBalanceBlock({
           dataSource={balances}
           columns={columns(yearRange)}
         />
+        {balances.map((balance) => {
+          const note = nettedYearsNote(balance);
+          return note === null ? null : (
+            <Typography.Text key={balance.leave_type_id} type="secondary">
+              {`${balance.name}. ${note}`}
+            </Typography.Text>
+          );
+        })}
       </Space>
     );
   }

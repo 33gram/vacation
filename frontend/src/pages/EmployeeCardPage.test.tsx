@@ -668,6 +668,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
           working_year_end: "2027-03-10",
           balance: "4.00",
           total_balance: total,
+          netted_between_years: "0.00",
           forecast_accrual: null,
           reserved_by_requests: "0.00",
           history: [
@@ -793,6 +794,23 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
         "2 события журнала (не считая автоматического начисления, списаний и возвратов по заявкам) с датой позже даты увольнения не входят в остаток на дату увольнения",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("names the kind whose minus of other working years is taken out (FR-BAL-002/3)", async () => {
+    const body = balances();
+    const [kind] = body.balances;
+    body.balances = [
+      { ...kind!, netted_between_years: "14.00" },
+      { ...kind!, leave_type_id: 2, name: "Отгул" },
+    ];
+    mockCard({ status: 200, body });
+    renderApp("/employees/2");
+    const section = await block();
+
+    const notes = await section.findAllByText(/Минус одних рабочих лет/);
+    expect(notes.map((note) => note.textContent)).toEqual([
+      "Ежегодный оплачиваемый. Минус одних рабочих лет вычтен из остатка других: 14 кал. дн.",
+    ]);
   });
 
   it("names the approved absences that end after the termination date (FR-EMP-004/13)", async () => {

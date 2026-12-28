@@ -1,0 +1,431 @@
+"""Смена даты приёма, когда по сотруднику есть списания и корректировки (T-M3-36, `FR-BAL-003/2`,
+раздел 13 п. 84, 85).
+
+Идёт настоящий путь: заявки, их согласование и правка карточки через сервисы. Ожидаемое начисление
+считает независимая модель ниже (`accrued`), а не функции модуля остатка. ГРАНИЦЫ случайных
+историй: только основной вид, норма 28, без начального остатка из импорта и без параллельных
+запросов (гонки - `tests/test_concurrent_hire_date.py`).
+"""
+
+from __future__ import annotations
+
+import calendar
+import collections
+import datetime
+import random
+from decimal import ROUND_HALF_UP, Decimal
+
+import pytest
+from sqlalchemy import func, select
+
+from app.models.employee import Employee
+from app.models.leave_balance_entry import USAGE, USAGE_REVERSAL, LeaveBalanceEntry
+from app.modules.balances.service import (
+    accrue_before_read,
+    adjust_balance,
+    get_display_balances,
+    get_working_year,
+)
+from app.modules.employees.employee_service import deactivate_employee, update_employee
+from app.modules.requests.service import LeaveRequestError
+from app.schemas.employee import EmployeeDeactivate, EmployeeUpdate
+from tests.modules.auth.factories import bearer_header, make_department
+from tests.modules.requests.helpers import kind_by_code, load_calendar
+from tests.modules.requests.test_leave_usage import DAY, Case, D, _case, _clock
+
+ZERO = Decimal(0)
+HIRED, MOVED = D(2026, 1, 1), D(2026, 1, 12)
+TODAY = D(2026, 11, 16)
+
+
+# --- независимая модель начисления ----------------------------------------------------------------
+
+
+def plus_months(day: datetime.date, months: int) -> datetime.date:
+    years, month = divmod(day.month - 1 + months, 12)
+    year = day.year + years
+    return D(year, month + 1, min(day.day, calendar.monthrange(year, month + 1)[1]))
+
+
+def year_starts(hired: datetime.date, until: datetime.date) -> list[datetime.date]:
+    starts = []
+    while plus_months(hired, 12 * len(starts)) <= until:
+        starts.append(plus_months(hired, 12 * len(starts)))
+    return starts
+
+
+def accrued(hired: datetime.date, until: datetime.date, card: datetime.date) -> Decimal:
+    """Начислено за все рабочие годы к концу дня `until`: 28 дней за 12 месяцев, остаток месяца от
+    15 дней - целый месяц; год, который кончился до появления карточки `card`, не начисляется."""
+    total = ZERO
+    for index in range(len(year_starts(hired, until))):
+        if plus_months(hired, 12 * (index + 1)) <= card:
+            continue
+        months, after = 0, until + DAY
+        while months < 12 and plus_months(hired, 12 * index + months + 1) <= after:
+            months += 1
+        if months < 12 and (after - plus_months(hired, 12 * index + months)).days >= 15:
+            months += 1
+        total += (Decimal(28 * months) / 12).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    return total
+
+
+# --- сотрудник ------------------------------------------------------------------------------------
+
+
+class Person:
+    """Сотрудник основного вида и то, что по нему ДОЛЖНО быть: дата приёма и список величин."""
+
+    def __init__(self, case: Case, hired: datetime.date, department_id: int) -> None:
+        self.case, self.session = case, case.session
+        self.hired = self.card = hired
+        self.department_id = department_id
+        self.last_day: datetime.date | None = None
+        self.usages: dict[int, tuple[datetime.date, Decimal]] = {}  # заявка -> (дата, дни)
+        self.adjustments: list[tuple[datetime.date, Decimal]] = []
+
+    async def employee(self) -> Employee:
+        return await self.session.get_one(Employee, self.case.ctx.employee_id)
+
+    async def move(self, hired: datetime.date) -> None:
+        """Правка карточки: меняется только дата приёма."""
+        employee = await self.employee()
+        await update_employee(
+            self.session,
+            employee.id,
+            EmployeeUpdate(
+                full_name=employee.full_name,
+                personnel_number=employee.personnel_number,
+                department_id=self.department_id,
+                position=employee.position,
+                hire_date=hired,
+                manager_id=employee.manager_id,
+                email=employee.email,
+                work_schedule_type=employee.work_schedule_type,
+                auth_type="ldap",
+            ),
+            actor=await self.case.actor(),
+        )
+        self.hired = hired
+
+    async def fire(self, last_day: datetime.date) -> None:
+        await deactivate_employee(
+            self.session,
+            self.case.ctx.employee_id,
+            EmployeeDeactivate(termination_date=last_day),
+            actor=await self.case.actor(),
+        )
+        self.last_day = last_day
+
+    async def adjust(self, quantity: int, on: datetime.date) -> None:
+        start, end = await get_working_year(self.session, self.case.ctx.employee_id, on)
+        await adjust_balance(
+            self.session,
+            employee_id=self.case.ctx.employee_id,
+            leave_type_id=self.case.kind.id,
+            working_year_start=start,
+            working_year_end=end,
+            quantity=Decimal(quantity),
+            reason="корректировка для теста",
+            actor_account_id=self.case.ctx.hr_account_id,
+            entry_date=on,
+        )
+        self.adjustments.append((on, Decimal(quantity)))
+
+    async def leave(self, today: datetime.date, days: int, start: datetime.date):
+        request = await self.case.leave(days, start)
+        self.usages[request.id] = (min(today, start), request.quantity)
+        return request
+
+    async def cancel(self, request) -> None:
+        await self.case.approve(await self.case.cancel(request))
+        del self.usages[request.id]
+
+    def expected(self, day: datetime.date) -> Decimal:
+        until = day if self.last_day is None else min(day, self.last_day)
+        return (
+            accrued(self.hired, until, self.card)
+            - sum((days for on, days in self.usages.values() if on <= day), ZERO)
+            + sum((days for on, days in self.adjustments if on <= day), ZERO)
+        )
+
+    async def check(self, today: datetime.date, shown_on: list[datetime.date]) -> int:
+        """Общий остаток на КАЖДУЮ дату - по модели; показ по годам на даты `shown_on` в сумме равен
+        ему, минус - только у текущего года. Возвращает число проверенных дат."""
+        employee_id, kind_id = self.case.ctx.employee_id, self.case.kind.id
+        await accrue_before_read(self.session, employee_id=employee_id, as_of=today)
+        rows = await self.session.execute(
+            select(LeaveBalanceEntry.entry_date, func.sum(LeaveBalanceEntry.quantity))
+            .where(
+                LeaveBalanceEntry.employee_id == employee_id,
+                LeaveBalanceEntry.leave_type_id == kind_id,
+            )
+            .group_by(LeaveBalanceEntry.entry_date)
+        )
+        by_day = dict(rows.tuples().all())
+        end = today if self.last_day is None else min(today, self.last_day)
+        day = first = min([self.hired, *by_day]) - DAY
+        total = ZERO
+        while day <= end:
+            total += by_day.get(day, ZERO)
+            assert total == self.expected(day), (day, self.hired, self.last_day)
+            day += DAY
+        for day in [end, *(day for day in shown_on if day <= end)]:
+            starts = year_starts(self.hired, day)
+            current = starts[-1] if starts else None
+            shown = await get_display_balances(
+                self.session, employee_id, kind_id, current_year_start=current, as_of=day
+            )
+            assert shown.total == self.expected(day) == await self.case.total(day)
+            if current is not None:
+                assert [y for y, days in shown.by_year.items() if days < 0] in ([], [current])
+        return (end - first).days + 1
+
+
+async def _person(session, hired: datetime.date) -> Person:
+    await load_calendar(session, (2025, 2026, 2027, 2028))
+    case = await _case(session, await kind_by_code(session, "annual_paid"))
+    employee = await session.get_one(Employee, case.ctx.employee_id)
+    employee.hire_date = hired
+    employee.created_at = datetime.datetime(hired.year, hired.month, hired.day, tzinfo=datetime.UTC)
+    department = await make_department(session)
+    await session.flush()
+    return Person(case, hired, department.id)
+
+
+@pytest.fixture
+async def person(db_session, monkeypatch) -> Person:
+    """Принят 01.01.2026, сегодня 16.11.2026."""
+    _clock(monkeypatch, TODAY)
+    return await _person(db_session, HIRED)
+
+
+async def _entries(person: Person) -> list[tuple]:
+    rows = await person.session.execute(
+        select(
+            LeaveBalanceEntry.entry_type,
+            LeaveBalanceEntry.quantity,
+            LeaveBalanceEntry.working_year_start,
+        )
+        .where(LeaveBalanceEntry.employee_id == person.case.ctx.employee_id)
+        .order_by(LeaveBalanceEntry.id)
+    )
+    return [tuple(row) for row in rows]
+
+
+# --- случаи ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_usage_and_its_reversal_do_not_hinder_a_new_hire_date(
+    person, api_client, cancelled
+) -> None:
+    """`FR-BAL-003/2`, п. 84: принят 01.01.2026, согласован отпуск 14 дней, новая дата 12.01.2026.
+    Остаток - начисленное по новой дате минус 14, события заявки на прежнем году и новых о ней нет,
+    на экране минуса у прежнего года нет."""
+    request = await person.leave(TODAY, 14, D(2026, 12, 1))
+    if cancelled:
+        await person.cancel(request)
+    before = [e for e in await _entries(person) if e[0] in (USAGE, USAGE_REVERSAL)]
+
+    await person.move(MOVED)
+
+    assert [e for e in await _entries(person) if e[0] in (USAGE, USAGE_REVERSAL)] == before
+    assert {year for *_, year in before} == {HIRED}
+    # С 12.01 по 16.11 - десять месяцев и пять дней: 28 / 12 * 10.
+    left = Decimal("23.33") - (0 if cancelled else 14)
+    assert await person.case.total(TODAY) == left == person.expected(TODAY)
+    response = await api_client.get(
+        f"/api/employees/{person.case.ctx.employee_id}/balances",
+        headers=bearer_header(await person.case.actor()),
+    )
+    [shown] = [b for b in response.json()["balances"] if b["code"] == "annual_paid"]
+    assert (shown["working_year_start"], shown["working_year_end"]) == ("2026-01-12", "2027-01-12")
+    assert Decimal(shown["balance"]) == Decimal(shown["total_balance"]) == left
+    assert Decimal(shown["netted_between_years"]) == (0 if cancelled else 14)
+
+
+async def test_an_adjustment_of_a_vanished_year_is_kept_and_can_be_spent(person) -> None:
+    """`FR-BAL-003/2`, п. 85: +3 на исчезнувшем году входит в общий остаток, следующее списание
+    берёт её первой, конец этого года - из журнала."""
+    await person.adjust(3, D(2026, 5, 4))
+    await person.move(MOVED)
+    assert await person.case.total(TODAY) == Decimal("26.33")
+
+    request = await person.leave(TODAY, 14, D(2026, 12, 1))
+
+    charged = await person.case.entries(USAGE, request)
+    assert [(e.working_year_start, e.working_year_end, e.quantity) for e in charged] == [
+        (HIRED, D(2027, 1, 1), -3),
+        (MOVED, D(2027, 1, 12), -11),
+    ]
+    await person.check(TODAY, [])
+
+
+@pytest.mark.parametrize("moved", [MOVED, D(2025, 12, 1), D(2025, 1, 1)])
+@pytest.mark.parametrize(
+    "then", ["approval", "cancellation", "transfer", "dismissal", "adjustment", "return"]
+)
+async def test_the_journal_goes_on_after_a_new_hire_date(person, monkeypatch, moved, then) -> None:
+    """`FR-BAL-003/2`: после смены даты приёма остаток верен на каждую дату и дальше - при новом
+    согласовании, отмене прежнего отпуска, переносе, увольнении задним числом, корректировке и
+    возврате прежней даты."""
+    first = await person.leave(TODAY, 14, D(2026, 12, 1))
+    await person.adjust(-2, D(2026, 3, 2))
+    await person.move(moved)
+    today = D(2026, 11, 20)
+    _clock(monkeypatch, today)
+
+    if then == "approval":
+        await person.leave(today, 20, D(2027, 2, 1))
+    elif then == "cancellation":
+        await person.cancel(first)
+    elif then == "transfer":
+        moved_leave = await person.case.approve(
+            await person.case.transfer(first, D(2027, 1, 18), 10)
+        )
+        del person.usages[first.id]
+        person.usages[moved_leave.id] = (today, Decimal(10))
+    elif then == "dismissal":
+        await person.fire(D(2026, 11, 17))
+        await person.check(today, [])
+        await person.cancel(first)
+    elif then == "adjustment":
+        await person.adjust(5, today)
+    else:
+        await person.move(HIRED)
+
+    await person.check(today, [D(2026, 1, 5), D(2026, 6, 1), D(2026, 11, 16)])
+
+
+async def test_known_boundary_a_new_hire_date_may_leave_a_minus_and_it_is_shown(person) -> None:
+    """Граница `T-M3-36`: по новой дате заработано меньше, чем согласовано. Отказа нет, минус виден
+    у текущего рабочего года."""
+    await person.leave(TODAY, 25, D(2026, 12, 1))
+
+    await person.move(D(2026, 8, 3))
+
+    assert await person.case.total(TODAY) == Decimal("7.00") - 25  # три месяца из двенадцати
+    shown = await get_display_balances(
+        person.session,
+        person.case.ctx.employee_id,
+        person.case.kind.id,
+        current_year_start=D(2026, 8, 3),
+        as_of=TODAY,
+    )
+    assert {year: days for year, days in shown.by_year.items() if days} == {D(2026, 8, 3): -18}
+
+
+# --- свойство на случайных историях ---------------------------------------------------------------
+
+
+async def random_history(session, monkeypatch, seed: int) -> collections.Counter:
+    """Заявки, согласования, отмены, переносы, корректировки и смены даты приёма вперемежку, в конце
+    - увольнение (бывает задним числом) и ещё действия. После каждой смены даты и в конце остаток
+    сверяется на каждую дату. Отказы допустимы и ничего не меняют."""
+    rng, seen = random.Random(seed), collections.Counter()
+    first_hired = D(2025, 1, 1) + rng.randint(0, 420) * DAY
+    person = await _person(session, first_hired)
+    case, today = person.case, first_hired + rng.randint(30, 500) * DAY
+    _clock(monkeypatch, today)
+    requests, dates = [], [first_hired]
+
+    def absences(*statuses: str) -> list:
+        return [r for r in requests if r.is_absence and r.status in statuses]
+
+    async def move() -> None:
+        kind = rng.choice(["days", "days", "years", "back"])
+        if kind == "days":
+            hired = person.hired + rng.choice([-1, 1]) * rng.randint(1, 70) * DAY
+        elif kind == "years":
+            hired = plus_months(person.hired, 12 * rng.choice([-2, -1, 1]))
+        else:
+            hired = rng.choice(dates)
+        latest = [today, *(r.start_date for r in absences("pending", "approved"))]
+        if person.last_day is not None:
+            latest.append(person.last_day)
+        if hired == person.hired or hired > min(latest):
+            return
+        seen["сдвиг вперёд" if hired > person.hired else "сдвиг назад"] += 1
+        seen["сдвиг на годы"] += kind == "years"
+        seen["возврат к прежней дате"] += kind == "back"
+        seen["сдвиг при списаниях"] += bool(person.usages)
+        await person.move(hired)
+        dates.append(hired)
+        await check()
+
+    async def check() -> None:
+        days = [person.hired + rng.randint(-20, 500) * DAY for _ in range(3)]
+        seen["даты"] += await person.check(today, days)
+
+    async def submit() -> None:
+        start = max(person.hired, today + rng.randint(-25, 70) * DAY)
+        requests.append(await case.submit(rng.randint(1, 30), start))
+
+    async def approve() -> None:
+        pending = [r for r in requests if r.status == "pending"]
+        if not pending:
+            return
+        request = await case.approve(rng.choice(pending))
+        if request.related_request_id is not None:
+            del person.usages[request.related_request_id]
+        if request.is_absence:
+            person.usages[request.id] = (min(today, request.start_date), request.quantity)
+        seen["согласовано"] += 1
+
+    async def cancel() -> None:
+        if absences("approved"):
+            requests.append(await case.cancel(rng.choice(absences("approved"))))
+
+    async def transfer() -> None:
+        if absences("approved"):
+            chosen = rng.choice(absences("approved"))
+            start = today + rng.randint(1, 60) * DAY
+            requests.append(
+                await case.transfer(chosen, start, rng.randint(1, int(chosen.quantity)))
+            )
+
+    async def adjust() -> None:
+        end = today if person.last_day is None else min(today, person.last_day)
+        on = person.hired + rng.randint(0, (end - person.hired).days) * DAY
+        await person.adjust(rng.choice([-5, -2, 3, 6]), on)
+        seen["корректировка"] += 1
+
+    async def act(action) -> None:
+        usages = dict(person.usages)
+        if action is move:  # правка карточки коммитит сама
+            await move()
+            return
+        try:
+            async with session.begin_nested():
+                await action()
+        except LeaveRequestError:
+            person.usages = usages
+            seen["отказ"] += 1
+        for request in requests:
+            await session.refresh(request)
+
+    actions = [submit, submit, approve, approve, approve, cancel, transfer, adjust, move, move]
+    for _ in range(rng.randint(10, 18)):
+        today += rng.randint(0, 25) * DAY
+        _clock(monkeypatch, today)
+        await act(rng.choice(actions))
+    if rng.random() < 0.6:
+        await person.fire(max(person.hired, today - rng.randint(0, 60) * DAY))
+        seen["увольнение"] += 1
+        await check()
+        for _ in range(4):
+            await act(rng.choice([approve, cancel, adjust, move]))
+    await check()
+    seen["истории"] += 1
+    return seen
+
+
+@pytest.mark.parametrize("seed", range(12))
+async def test_the_total_on_every_day_is_the_accrual_by_the_new_date_and_the_events(
+    db_session, monkeypatch, seed
+) -> None:
+    """`FR-BAL-003/2`: на любую дату общий остаток = начисление по нынешней дате приёма плюс все
+    списания, возвраты и корректировки не позже неё, сколько бы раз дату приёма ни меняли."""
+    seen = await random_history(db_session, monkeypatch, seed)
+    assert seen["даты"] > 0

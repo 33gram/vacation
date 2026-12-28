@@ -36,6 +36,19 @@ function mockBackend(role: string) {
   });
 }
 
+const LEFT_TITLE = "Согласованные отсутствия заканчиваются позже даты увольнения: отмените их";
+const LEFT_LEAVE = {
+  request_id: 5,
+  leave_type_name: "Ежегодный оплачиваемый",
+  start_date: "2026-06-10",
+  end_date: "2026-06-23",
+  quantity: "13.00",
+  unit: "calendar_days",
+  charged: true,
+  adjust_used_part: true,
+};
+const ADJUST = "; отмена вернёт и дни, использованные до увольнения: внесите их корректировкой остатка";
+
 describe("employee card (T-M1-19, FR-EMP-001)", () => {
   it("shows the department NAME and manager's full name, not raw ids", async () => {
     mockBackend("hr_admin");
@@ -648,6 +661,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
       capped_at_termination: false,
       has_termination_closeout: true,
       events_after_termination: 0,
+      absences_after_termination: [] as unknown[],
       balances: [
         {
           leave_type_id: 1,
@@ -658,6 +672,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
           working_year_end: "2027-03-10",
           balance: "4.00",
           total_balance: total,
+          netted_between_years: "0.00",
           forecast_accrual: null,
           reserved_by_requests: "0.00",
           history: [
@@ -780,9 +795,69 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
 
     expect(
       await section.findByText(
-        "2 события журнала (не считая автоматического начисления) с датой позже даты увольнения не входят в остаток на дату увольнения",
+        "2 события журнала (не считая автоматического начисления, списаний и возвратов по заявкам) с датой позже даты увольнения не входят в остаток на дату увольнения",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("names the kind whose minus of other working years is taken out (FR-BAL-002/3)", async () => {
+    const body = balances();
+    const [kind] = body.balances;
+    body.balances = [
+      { ...kind!, netted_between_years: "14.00" },
+      { ...kind!, leave_type_id: 2, name: "Отгул" },
+    ];
+    mockCard({ status: 200, body });
+    renderApp("/employees/2");
+    const section = await block();
+
+    const notes = await section.findAllByText(/Минус одних рабочих лет/);
+    expect(notes.map((note) => note.textContent)).toEqual([
+      "Ежегодный оплачиваемый. Минус одних рабочих лет вычтен из остатка других: 14 кал. дн.",
+    ]);
+  });
+
+  it("names the approved absences that end after the termination date (FR-EMP-004/13)", async () => {
+    mockCard({
+      status: 200,
+      body: balances({
+        absences_after_termination: [
+          LEFT_LEAVE,
+          { ...LEFT_LEAVE, request_id: 6, adjust_used_part: false },
+          { ...LEFT_LEAVE, request_id: 7, charged: false, adjust_used_part: false },
+        ],
+      }),
+    });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(await section.findByText(LEFT_TITLE)).toBeInTheDocument();
+    expect(section.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      `Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026, 13 кал. дн.: списано с остатка на дату увольнения${ADJUST}`,
+      "Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026, 13 кал. дн.: списано с остатка на дату увольнения",
+      "Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026, 13 кал. дн.: с остатка на дату увольнения не списано",
+    ]);
+  });
+
+  it("names them even when the card has no kinds with a balance", async () => {
+    mockCard({
+      status: 200,
+      body: { ...balances({ absences_after_termination: [LEFT_LEAVE] }), balances: [] },
+    });
+    renderApp("/employees/2");
+    const section = await block();
+
+    expect(await section.findByText(LEFT_TITLE)).toBeInTheDocument();
+    expect(section.getByText("Остатков нет")).toBeInTheDocument();
+  });
+
+  it("draws no line about absences when there are none", async () => {
+    mockCard({ status: 200, body: balances() });
+    renderApp("/employees/2");
+    const section = await block();
+
+    await section.findByText(/Отметка о фиксации:/);
+    expect(section.queryByText(LEFT_TITLE)).not.toBeInTheDocument();
   });
 
   it("draws no late-events line when there are none", async () => {
@@ -853,7 +928,7 @@ describe("a hire date after the termination date (FR-EMP-004/3, PR #207 review)"
 });
 
 describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
-  function mockDeactivation(late: number) {
+  function mockDeactivation(late: number, absences: unknown[] = []) {
     setAccessToken("token");
     setFetchHandler((method, pathname, init) => {
       if (method === "GET" && pathname === "/api/auth/me") {
@@ -880,6 +955,7 @@ describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
             employment_status: "terminated",
             termination_date: body.termination_date,
             events_after_termination: late,
+            absences_after_termination: absences,
           },
         };
       }
@@ -903,10 +979,22 @@ describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
 
     expect(
       await screen.findByText(
-        "1 событие журнала (не считая автоматического начисления) с датой позже даты увольнения не входит в остаток на дату увольнения",
+        "1 событие журнала (не считая автоматического начисления, списаний и возвратов по заявкам) с датой позже даты увольнения не входит в остаток на дату увольнения",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText(/Сотрудник деактивирован/)).toBeInTheDocument();
+  });
+
+  it("names the approved absences to cancel, and the strip closes (FR-EMP-004/13)", async () => {
+    mockDeactivation(0, [LEFT_LEAVE]);
+    await deactivate();
+
+    const strip = (await screen.findByText(LEFT_TITLE)).closest<HTMLElement>('[role="alert"]')!;
+    expect(within(strip).getByRole("listitem")).toHaveTextContent(
+      `Ежегодный оплачиваемый, 10.06.2026 — 23.06.2026, 13 кал. дн.: списано с остатка на дату увольнения${ADJUST}`,
+    );
+    await userEvent.setup().click(within(strip).getByRole("button"));
+    await waitFor(() => expect(screen.queryByText(LEFT_TITLE)).not.toBeInTheDocument());
   });
 
   it("shows no strip when the answer says there are no such events", async () => {
@@ -914,6 +1002,7 @@ describe("the warning at the moment of deactivation (FR-EMP-004/11)", () => {
     await deactivate();
 
     expect(screen.queryByText(/с датой позже даты увольнения/)).not.toBeInTheDocument();
+    expect(screen.queryByText(LEFT_TITLE)).not.toBeInTheDocument();
   });
 });
 

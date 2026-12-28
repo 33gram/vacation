@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.modules.auth.password_policy import MAX_PASSWORD_LENGTH_CHARS
+from app.schemas.balance import AbsenceAfterTermination
 from app.schemas.types import DbId, SafeSecret, SafeText
 
 WorkScheduleType = Literal["standard", "shift"]
@@ -48,10 +49,12 @@ class EmployeeOut(BaseModel):
 class EmployeeDeactivateOut(EmployeeOut):
     """Ответ деактивации: карточка и предупреждение `FR-EMP-004/11` - сколько событий журнала
     остатка (кроме автоматического начисления) датировано позже даты увольнения и в остаток на
-    неё не входит (`T-M1-37`, раздел 13 п. 46); 0 - таких нет. Деактивация проходит в любом
+    неё не входит (`T-M1-37`, раздел 13 п. 46); 0 - таких нет - и согласованные отсутствия,
+    которые заканчиваются позже даты увольнения (`FR-EMP-004/13`). Деактивация проходит в любом
     случае."""
 
     events_after_termination: int
+    absences_after_termination: list[AbsenceAfterTermination]
 
 
 class EmployeeCardFields(BaseModel):

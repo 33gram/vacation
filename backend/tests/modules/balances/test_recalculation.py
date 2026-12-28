@@ -226,7 +226,7 @@ async def test_fr_bal_003_a_vanishing_year_with_a_manual_adjustment_is_refused_a
     await _set_hire(db_session, ctx, D(2026, 3, 20))
     before = len(await _events(db_session, ctx))
 
-    with pytest.raises(BalanceEntryError, match="manual_adjustment"):
+    with pytest.raises(BalanceEntryError, match="корректировка"):
         await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
 
     assert len(await _events(db_session, ctx)) == before
@@ -240,7 +240,7 @@ async def test_fr_bal_003_a_vanishing_year_with_an_initial_import_is_refused(db_
     await _set_hire(db_session, ctx, D(2026, 3, 20))
     before = len(await _events(db_session, ctx))
 
-    with pytest.raises(BalanceEntryError, match="initial_import"):
+    with pytest.raises(BalanceEntryError, match="начальный остаток"):
         await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
 
     assert len(await _events(db_session, ctx)) == before
@@ -648,13 +648,14 @@ async def test_fr_bal_003_a_vanishing_year_with_a_usage_event_is_refused(db_sess
             entry_type=USAGE,
             quantity=Decimal("-2"),
             entry_date=D(2026, 6, 1),
+            leave_request_id=ctx.request_id,
         )
     )
     await db_session.flush()
     await _set_hire(db_session, ctx, D(2026, 3, 20))
     before = len(await _events(db_session, ctx))
 
-    with pytest.raises(BalanceEntryError, match="usage"):
+    with pytest.raises(BalanceEntryError, match="списание по заявке -2.00 от 01.06.2026"):
         await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
 
     assert len(await _events(db_session, ctx)) == before

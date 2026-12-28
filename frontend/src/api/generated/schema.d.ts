@@ -528,6 +528,44 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * AbsenceAfterTermination
+         * @description Согласованное отсутствие, которое заканчивается позже даты увольнения и не отменено. Кроме
+         *     больничного (`requirements.md` §13 п. 82).
+         */
+        AbsenceAfterTermination: {
+            /** Request Id */
+            request_id: number;
+            /** Leave Type Name */
+            leave_type_name: string;
+            /**
+             * Start Date
+             * Format: date
+             */
+            start_date: string;
+            /**
+             * End Date
+             * Format: date
+             */
+            end_date: string;
+            /** Quantity */
+            quantity: string;
+            /**
+             * Unit
+             * @enum {string}
+             */
+            unit: "calendar_days" | "working_days" | "hours";
+            /**
+             * Charged
+             * @description Списано ли с остатка на дату увольнения.
+             */
+            charged: boolean;
+            /**
+             * Adjust Used Part
+             * @description Списано и началось не позже даты увольнения: отмена вернёт и использованные дни, их вносит корректировка.
+             */
+            adjust_used_part: boolean;
+        };
+        /**
          * AccrualYearOut
          * @description Начисления одного рабочего года, свёрнутые сервером (`T-M2-30`, `FR-BAL-002`):
          *     сумма событий `accrual` года на дату запроса. Это агрегат, а не событие: у него нет
@@ -759,6 +797,8 @@ export interface components {
             has_termination_closeout: boolean;
             /** Events After Termination */
             events_after_termination: number;
+            /** Absences After Termination */
+            absences_after_termination: components["schemas"]["AbsenceAfterTermination"][];
             /** Balances */
             balances: components["schemas"]["LeaveTypeBalanceOut"][];
         };
@@ -813,7 +853,8 @@ export interface components {
          * EmployeeDeactivateOut
          * @description Ответ деактивации: карточка и предупреждение `FR-EMP-004/11` - сколько событий журнала
          *     остатка (кроме автоматического начисления) датировано позже даты увольнения и в остаток на
-         *     неё не входит (`T-M1-37`, раздел 13 п. 46); 0 - таких нет. Деактивация проходит в любом
+         *     неё не входит (`T-M1-37`, раздел 13 п. 46); 0 - таких нет - и согласованные отсутствия,
+         *     которые заканчиваются позже даты увольнения (`FR-EMP-004/13`). Деактивация проходит в любом
          *     случае.
          */
         EmployeeDeactivateOut: {
@@ -855,6 +896,8 @@ export interface components {
             can_deactivate: boolean;
             /** Events After Termination */
             events_after_termination: number;
+            /** Absences After Termination */
+            absences_after_termination: components["schemas"]["AbsenceAfterTermination"][];
         };
         /** EmployeeOut */
         EmployeeOut: {
@@ -1260,6 +1303,8 @@ export interface components {
             balance: string;
             /** Total Balance */
             total_balance: string;
+            /** Netted Between Years */
+            netted_between_years: string;
             /** Forecast Accrual */
             forecast_accrual: string | null;
             /** Reserved By Requests */
@@ -1806,7 +1851,7 @@ export interface operations {
     get_employee_balances_api_employees__employee_id__balances_get: {
         parameters: {
             query?: {
-                /** @description Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ (FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи; дни заявок на согласовании в числах не вычтены, а показаны отдельно (reserved_by_requests), запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, capped_at_termination=true). */
+                /** @description Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ (FR-BAL-002/2, is_forecast=true): записанное, где согласованные отпуска уже списаны, плюс начисление без записи; дни заявок на согласовании в числах не вычтены, а показаны отдельно (reserved_by_requests), запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, capped_at_termination=true). */
                 as_of?: string | null;
             };
             header?: never;

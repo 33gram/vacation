@@ -9,6 +9,7 @@ from decimal import Decimal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.leave_request import APPROVED, LeaveRequest
 from app.modules.balances.accrual import compute_accrual, working_year_starts
 from tests.modules.auth.factories import make_account, make_employee
 
@@ -24,6 +25,25 @@ class Context:
     other_leave_type_id: int
     actor_id: int
     other_actor_id: int
+    request_id: int  # согласованная заявка: на неё ссылаются `usage` и `usage_reversal`
+
+
+async def make_request(
+    session: AsyncSession, employee_id: int, leave_type_id: int, account_id: int
+) -> int:
+    """Согласованная заявка прямой вставкой: ссылка события списания, шагов у неё нет."""
+    request = LeaveRequest(
+        employee_id=employee_id,
+        leave_type_id=leave_type_id,
+        start_date=EVENT_DATE,
+        end_date=EVENT_DATE,
+        quantity=Decimal(1),
+        status=APPROVED,
+        created_by_account_id=account_id,
+    )
+    session.add(request)
+    await session.flush()
+    return request.id
 
 
 async def make_context(session: AsyncSession, suffix: str = "a") -> Context:
@@ -40,6 +60,8 @@ async def make_context(session: AsyncSession, suffix: str = "a") -> Context:
         other_leave_type_id=ids["unpaid"],
         actor_id=hr_one.id,
         other_actor_id=hr_two.id,
+        # Другого вида: основной некоторые тесты удаляют из справочника.
+        request_id=await make_request(session, employee.id, ids["unpaid"], hr_one.id),
     )
 
 

@@ -122,6 +122,7 @@ export function leaveTypeBalanceResponse(
     working_year_end: "2027-03-09",
     balance: "18.67",
     total_balance: "18.67",
+    netted_between_years: "0.00",
     forecast_accrual: null,
     reserved_by_requests: "0.00",
     history: [balanceEntryResponse({ entry_type: "manual_adjustment" })],
@@ -143,6 +144,7 @@ export function balancesResponse(
     capped_at_termination: false,
     has_termination_closeout: false,
     events_after_termination: 0,
+    absences_after_termination: [],
     balances,
     ...overrides,
   };

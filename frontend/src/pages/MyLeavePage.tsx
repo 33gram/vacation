@@ -13,6 +13,7 @@ import {
   entryTypeLabel,
   formatAmount,
   historyRows,
+  nettedYearsNote,
   type EntryType,
   type HistoryRow,
   type LeaveTypeBalance,
@@ -134,7 +135,7 @@ export function MyLeavePage() {
             style={{ marginTop: 8 }}
             message="Прогноз, в журнал не записано"
             description={
-              `Учтено только начисление по действующим правилам; дни заявок на согласовании показаны отдельно («Зарезервировано заявками») и из остатка не вычтены; запланированные отпуска не учтены.` +
+              `К записанному остатку прибавлено только начисление по действующим правилам; согласованные отпуска из остатка уже вычтены; дни заявок на согласовании показаны отдельно («Зарезервировано заявками») и из остатка не вычтены; запланированные отпуска графика не учтены.` +
               (recordedThrough
                 ? ` Журнал и начисления ниже записаны по ${formatDate(recordedThrough)} включительно.`
                 : "")
@@ -230,6 +231,7 @@ function LeaveTypeCard({
   // `null` (`!== null`).
   const added = balance.forecast_accrual ?? null;
   const forecast = added !== null;
+  const netted = nettedYearsNote(balance);
   // Зарезервировано заявками (`T-M3-05`, `ui.md` §6): число называет сервер, клиент не считает; от
   // даты показа не зависит и пометки «(прогноз)» не получает. Поля нет (сервер старой версии) -
   // строки нет.
@@ -261,6 +263,9 @@ function LeaveTypeCard({
           </Descriptions.Item>
         )}
       </Descriptions>
+      {netted !== null && (
+        <Typography.Paragraph type="secondary">{netted}</Typography.Paragraph>
+      )}
       <Typography.Title level={5}>
         {forecast && recordedThrough
           ? `История (записано по ${formatDate(recordedThrough)})`

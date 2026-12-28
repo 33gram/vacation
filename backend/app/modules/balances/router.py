@@ -48,8 +48,7 @@ from app.modules.balances.service import (
     count_entries_after_date,
     forecast_accrual,
     get_accrual_years,
-    get_balance,
-    get_total_balance,
+    get_display_balances,
     get_working_year,
     has_termination_closeout,
     list_entries,
@@ -57,6 +56,7 @@ from app.modules.balances.service import (
 )
 from app.modules.business_rules.business_day import business_today, business_zone
 from app.modules.employees import employee_service
+from app.modules.requests.after_termination import absences_after_termination
 from app.modules.requests.reservation import reserved_quantity
 from app.schemas.balance import (
     AccrualYearOut,
@@ -83,8 +83,9 @@ async def get_employee_balances(
         description=(
             "Дата показа остатка (BR-8); по умолчанию бизнес-день (NFR-LOC-002). Журнал по ней не "
             "меняется, начисление идёт до бизнес-дня. Дата позже бизнес-дня - ПРОГНОЗ "
-            "(FR-BAL-002/2, is_forecast=true): записанное плюс начисление без записи; дни заявок "
-            "на согласовании в числах не вычтены, а показаны отдельно (reserved_by_requests), "
+            "(FR-BAL-002/2, is_forecast=true): записанное, где согласованные отпуска уже списаны, "
+            "плюс начисление без записи; дни заявок на согласовании в числах не вычтены, а "
+            "показаны отдельно (reserved_by_requests), "
             "запланированные отпуска не учтены; дальше пяти лет вперёд - отказ 400. У уволенного "
             "дата позже даты увольнения читается как дата увольнения (FR-EMP-004/8, "
             "capped_at_termination=true)."
@@ -163,6 +164,15 @@ async def get_employee_balances(
         .all()
     )
 
+    # Резерв читается РАНЬШЕ остатка: замка здесь нет, и согласование может пройти между чтениями.
+    # Тогда дни на мгновение видны и в резерве, и в списании; при обратном порядке их не было бы
+    # нигде, и ответ показал бы их свободными (ревью PR #221; `plan.md` §4, «Списание и возврат
+    # дней», (9)).
+    reserved = {
+        leave_type.id: await reserved_quantity(session, employee_id, leave_type.id)
+        for leave_type in leave_types
+    }
+
     # Рабочий год даты от вида отпуска не зависит. Чистая функция, а не
     # `get_working_year`: сотрудник уже загружен, лишний запрос не нужен (в `POST` берётся
     # `get_working_year`, она оборачивает эту же функцию).
@@ -188,22 +198,24 @@ async def get_employee_balances(
 
     out: list[LeaveTypeBalanceOut] = []
     for leave_type in leave_types:
-        balance = (
-            await get_balance(session, employee_id, leave_type.id, year_start, as_of=on_date)
-            if year_start is not None
-            else Decimal(0)
-        )
-        total_balance = await get_total_balance(session, employee_id, leave_type.id, as_of=on_date)
         # `None` - числа ЗАПИСАНЫ: дата не позже бизнес-дня либо по виду начисления нет (оно есть
         # только у основного вида), и вперёд по нему ничего не считалось (PR #201 check, П-1).
         added: Decimal | None = None
+        forecast: dict[datetime.date, Decimal] = {}
         # Прогноз есть только у основного вида: это выбор показа; кому начислять, решает
         # `_require_main_leave_type` в сервисе, здесь второго решения нет.
         if is_forecast and leave_type.code == MAIN_LEAVE_TYPE_CODE:
-            added = sum(forecast_by_year.values(), Decimal(0))
-            total_balance += added
-            if year_start is not None:
-                balance += forecast_by_year.get(year_start, Decimal(0))
+            forecast = forecast_by_year
+            added = sum(forecast.values(), Decimal(0))
+        # Минус одних рабочих лет вычтен из других (`FR-BAL-002/3`); `total` от этого не меняется.
+        shown = await get_display_balances(
+            session,
+            employee_id,
+            leave_type.id,
+            current_year_start=year_start,
+            as_of=on_date,
+            forecast=forecast,
+        )
         out.append(
             LeaveTypeBalanceOut(
                 leave_type_id=leave_type.id,
@@ -212,12 +224,11 @@ async def get_employee_balances(
                 unit=leave_type.unit,
                 working_year_start=year_start,
                 working_year_end=year_end,
-                balance=balance,
-                total_balance=total_balance,
+                balance=shown.by_year.get(year_start, Decimal(0)) if year_start else Decimal(0),
+                total_balance=shown.total,
+                netted_between_years=shown.netted,
                 forecast_accrual=added,
-                reserved_by_requests=await reserved_quantity(
-                    session, employee_id, leave_type.id
-                ),
+                reserved_by_requests=reserved[leave_type.id],
                 history=[
                     BalanceEntryOut(
                         id=e.id,
@@ -259,6 +270,11 @@ async def get_employee_balances(
             await count_entries_after_date(session, employee_id, termination)
             if termination is not None
             else 0
+        ),
+        absences_after_termination=(
+            await absences_after_termination(session, employee_id, termination)
+            if termination is not None
+            else []
         ),
         balances=out,
     )

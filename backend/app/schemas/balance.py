@@ -58,8 +58,12 @@ class LeaveTypeBalanceOut(BaseModel):
     # Рабочий год, в который попадает дата запроса; `None` - дата раньше приёма.
     working_year_start: datetime.date | None
     working_year_end: datetime.date | None
-    balance: Decimal  # остаток за этот рабочий год на дату запроса
+    # Остаток за этот рабочий год на дату запроса, ДЛЯ ПОКАЗА (`FR-BAL-002/3`): минус других лет уже
+    # вычтен, поэтому число может отличаться от суммы событий года в `history` и `accrual_years`.
+    balance: Decimal
     total_balance: Decimal  # сумма по ВСЕМ рабочим годам на дату запроса
+    # Сколько минуса одних рабочих лет вычтено из остатка других; 0 - вычитания не было.
+    netted_between_years: Decimal
     # ПРОГНОЗ (`T-M2-33`, `FR-BAL-002/2`), свойство ВИДА: `None` значит ровно одно - по этому виду
     # числа выше ЗАПИСАНЫ в журнале (дата не позже бизнес-дня, либо по виду нет начисления, и вперёд
     # по нему ничего не считалось). Число (в том числе 0) - дата позже бизнес-дня и по виду
@@ -74,6 +78,25 @@ class LeaveTypeBalanceOut(BaseModel):
     # События БЕЗ начислений, по возрастанию даты; начисления - в `accrual_years` (`T-M2-30`).
     history: list[BalanceEntryOut]
     accrual_years: list[AccrualYearOut]  # по возрастанию начала года
+
+
+class AbsenceAfterTermination(BaseModel):
+    """Согласованное отсутствие, которое заканчивается позже даты увольнения и не отменено. Кроме
+    больничного (`requirements.md` §13 п. 82)."""
+
+    request_id: int
+    leave_type_name: str
+    start_date: datetime.date
+    end_date: datetime.date
+    quantity: Decimal  # дни или часы заявки: дат в ней может быть больше (праздники)
+    unit: Unit
+    charged: bool = Field(description="Списано ли с остатка на дату увольнения.")
+    adjust_used_part: bool = Field(
+        description=(
+            "Списано и началось не позже даты увольнения: отмена вернёт и использованные дни, их "
+            "вносит корректировка."
+        )
+    )
 
 
 class EmployeeBalancesOut(BaseModel):
@@ -96,10 +119,13 @@ class EmployeeBalancesOut(BaseModel):
     capped_at_termination: bool
     # Есть ли отметка фиксации остатка (`FR-EMP-004/10`); у деактивированных до `T-M1-37` - нет.
     has_termination_closeout: bool
-    # Сколько событий журнала (по любому виду, кроме автоматического начисления) датировано
-    # позже даты увольнения и в остаток на неё НЕ входят (`FR-EMP-004/11`); 0 - таких нет или
+    # Сколько событий журнала (по любому виду, кроме автоматического начисления, списаний и
+    # возвратов по заявкам) датировано позже даты увольнения и в остаток на неё НЕ входят
+    # (`FR-EMP-004/11`); 0 - таких нет или
     # сотрудник не уволен.
     events_after_termination: int
+    # Согласованные отсутствия, которые заканчиваются позже даты увольнения (`FR-EMP-004/13`).
+    absences_after_termination: list[AbsenceAfterTermination]
     balances: list[LeaveTypeBalanceOut]
 
 
@@ -125,4 +151,6 @@ class BalanceAdjustOut(BaseModel):
     leave_type_id: int
     working_year_start: datetime.date
     working_year_end: datetime.date
-    balance: Decimal  # новый остаток за этот рабочий год
+    # Новый остаток за этот рабочий год ПО ЖУРНАЛУ: минус других лет не вычтен (`FR-BAL-002/3` - о
+    # показе); экран после корректировки перечитывает остаток.
+    balance: Decimal

@@ -5,6 +5,7 @@ import type { Unit } from "./leaveType";
 export type EmployeeBalances = components["schemas"]["EmployeeBalancesOut"];
 export type LeaveTypeBalance = components["schemas"]["LeaveTypeBalanceOut"];
 export type BalanceEntry = components["schemas"]["BalanceEntryOut"];
+export type AbsenceAfterTermination = components["schemas"]["AbsenceAfterTermination"];
 export type AccrualYear = components["schemas"]["AccrualYearOut"];
 
 // ОДИН псевдоним `Unit` на фронтенде - из `leaveType.ts`: на бэкенде схема остатка берёт `Unit`
@@ -40,8 +41,8 @@ export type EntryType = BalanceEntry["entry_type"];
 // для несуществующего типа - тоже ("Object literal may only specify known properties").
 const ENTRY_TYPE_LABELS: Record<EntryType, string> = {
   accrual: "Начисление",
-  usage: "Списание",
-  usage_reversal: "Возврат при отмене",
+  usage: "Списание по заявке",
+  usage_reversal: "Возврат дней", // при отмене и при переносе: что именно, говорит причина
   manual_adjustment: "Корректировка HR",
   recalculation: "Пересчёт",
   initial_import: "Начальный остаток",
@@ -59,7 +60,7 @@ export function entryTypeLabel(entryType: EntryType): string {
 
 /** Предупреждение `FR-EMP-004/11` (раздел 13 п. 46): сколько событий журнала датировано позже
  * даты увольнения и в остаток на неё не входит. Сервер НЕ считает автоматическое начисление
- * (`accrual`, закрывающие `recalculation`) - строка так и говорит, чтобы не обещать больше, чем
+ * (`accrual`, закрывающие `recalculation`), списания и возвраты по заявкам - строка так и говорит, чтобы не обещать больше, чем
  * считает код. Число присылает сервер, клиент его не считает;
  * `null` - предупреждения нет (0 или поле не пришло: сервер старой версии). Слово «событие» и
  * глагол склоняются по числу (1 событие не входит, 2-4 события не входят, 5 событий не входят,
@@ -74,7 +75,7 @@ export function lateEventsWarning(count: number | undefined): string | null {
   const few = last >= 2 && last <= 4 && !(lastTwo >= 12 && lastTwo <= 14);
   const noun = one ? "событие" : few ? "события" : "событий";
   const verb = one ? "не входит" : "не входят";
-  return `${count} ${noun} журнала (не считая автоматического начисления) с датой позже даты увольнения ${verb} в остаток на дату увольнения`;
+  return `${count} ${noun} журнала (не считая автоматического начисления, списаний и возвратов по заявкам) с датой позже даты увольнения ${verb} в остаток на дату увольнения`;
 }
 
 /** Показ числа из ответа (`"18.67"`, `"-3.00"`) - ТОЛЬКО строковые операции: десятичная
@@ -91,6 +92,17 @@ export function formatQuantity(value: string, { signed = false } = {}): string {
 
 export function formatAmount(value: string, unit: Unit, options?: { signed?: boolean }): string {
   return `${formatQuantity(value, options)} ${unitLabel(unit)}`;
+}
+
+/** Пояснение `FR-BAL-002/3` (`ui.md` §6): минус одних рабочих лет сервер уже вычел из остатка
+ * других. Количество называет сервер; `null` - вычитания не было (ноль) или поле не пришло (сервер
+ * старой версии). */
+export function nettedYearsNote(balance: LeaveTypeBalance): string | null {
+  const netted = balance.netted_between_years ?? null;
+  if (netted === null || formatQuantity(netted) === "0") {
+    return null;
+  }
+  return `Минус одних рабочих лет вычтен из остатка других: ${formatAmount(netted, balance.unit)}`;
 }
 
 /** Строка таблицы истории: событие журнала ИЛИ свёрнутые начисления рабочего года

@@ -1,7 +1,10 @@
+import logging
+
 import pytest
 
 from app.core.config import Settings, get_settings
 from app.core.security import verify_password
+from app.modules.auth import bootstrap
 from app.modules.auth.bootstrap import ensure_bootstrap_admin
 from app.modules.auth.password_policy import MAX_PASSWORD_BYTES
 from app.modules.auth.repository import count_active_system_admins, get_account_by_login
@@ -127,6 +130,70 @@ async def test_handles_login_collision_gracefully(db_session) -> None:
     await ensure_bootstrap_admin(db_session)  # не должно поднять исключение
 
     assert await count_active_system_admins(db_session) == 0
+
+
+@pytest.fixture
+def own_login(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Логин, которого нет в словах текста ошибки: `admin` нашёлся бы в `system_admin`."""
+    settings = Settings(
+        _env_file=None,
+        bootstrap_admin_login="vydumannyi-koren",
+        bootstrap_admin_password="vydumannyi-parol",
+    )
+    monkeypatch.setattr(bootstrap, "get_settings", lambda: settings)
+    return settings.bootstrap_admin_login
+
+
+def _errors(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+async def test_a_card_with_the_bootstrap_login_as_its_email_is_reported(
+    db_session, api_client, caplog, own_login
+) -> None:
+    """`FR-AUTH-005`, `FR-AUTH-002/19`: запись создана, вход работает, ошибка без логина."""
+    employee = await make_employee(db_session, email=own_login.upper())
+    await make_account(db_session, employee_id=employee.id, auth_type="ldap")
+
+    await ensure_bootstrap_admin(db_session)
+    response = await api_client.post(
+        "/api/auth/login", json={"login": own_login, "password": "vydumannyi-parol"}
+    )
+
+    assert (response.status_code, response.json().get("role")) == (200, "system_admin")
+    [error] = _errors(caplog)
+    assert "email of an employee card" in error
+    assert own_login not in caplog.text.lower()
+
+
+async def test_a_switched_off_account_with_the_bootstrap_login_is_reported(
+    db_session, caplog, own_login
+) -> None:
+    """`FR-AUTH-005`: создать запись нельзя, администратора нет - об этом сказано, старт идёт."""
+    await make_account(db_session, login=own_login, role="system_admin", is_active=False)
+
+    await ensure_bootstrap_admin(db_session)
+
+    [error] = _errors(caplog)
+    assert "no acting system administrator" in error
+    assert own_login not in caplog.text
+
+
+async def test_the_race_of_two_replicas_is_not_an_error(db_session, monkeypatch, caplog) -> None:
+    """Другая реплика успела создать запись между проверкой и вставкой."""
+    await ensure_bootstrap_admin(db_session)
+    count = bootstrap.count_active_system_admins
+    answers = iter([0])
+
+    async def _first_none(session) -> int:
+        return 0 if next(answers, None) == 0 else await count(session)
+
+    monkeypatch.setattr(bootstrap, "count_active_system_admins", _first_none)
+
+    await ensure_bootstrap_admin(db_session)
+
+    assert _errors(caplog) == []
+    assert await count(db_session) == 1
 
 
 async def test_a_bootstrap_login_the_database_does_not_accept_is_refused_without_its_value(

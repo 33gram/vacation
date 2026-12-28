@@ -1,8 +1,9 @@
 """Локальная аутентификация по логину/e-mail и паролю (T-M1-08, FR-AUTH-002).
 
-Логин — `employees.email` для сотрудников с явно назначенным локальным
-входом либо `accounts.login` для служебных записей без карточки
-сотрудника (например, bootstrap-администратор, FR-AUTH-005).
+Логин — `accounts.login` для служебных записей без карточки сотрудника
+(например, bootstrap-администратор, FR-AUTH-005) либо `employees.email`
+для сотрудников с явно назначенным локальным входом; служебный логин
+ищется первым (FR-AUTH-002/19, T-M1-70).
 """
 
 from __future__ import annotations
@@ -37,13 +38,16 @@ from app.modules.business_rules.service import (
 async def _resolve_local_account(
     session: AsyncSession, login: str
 ) -> tuple[Account | None, Employee | None]:
-    employee = await get_employee_by_email(session, login)
-    if employee is not None:
-        account = await get_account_by_employee_id(session, employee.id)
-        return account, employee
-
+    # Служебный логин раньше карточки: иначе карточка с таким же e-mail перекрыла бы вход
+    # служебному администратору (`FR-AUTH-002/19`).
     account = await get_account_by_login(session, login)
-    return account, None
+    if account is not None:
+        return account, None
+
+    employee = await get_employee_by_email(session, login)
+    if employee is None:
+        return None, None
+    return await get_account_by_employee_id(session, employee.id), employee
 
 
 async def uses_local_auth(session: AsyncSession, login: str) -> bool:
@@ -85,6 +89,10 @@ async def _register_failed_attempt(session: AsyncSession, account: Account) -> N
     # (решение 26 раздела 13 требований); набрать статистику на разницу
     # в доли процента в таком окне ему не из чего. Числа и метод — T-M2-09
     # в docs/tasks.md; замер ручной, не CI-проверка.
+    # `T-M1-70`: числа выше сняты до смены порядка поиска. Теперь вход по
+    # e-mail карточки делает на один запрос (`get_account_by_login`) больше,
+    # чем несуществующий логин: медиана 0,18-0,19 мс против 0,12-0,13 мс у
+    # `SELECT 1` (три прогона по 3000 вызовов), тоже меньше 0,1 % от bcrypt.
     rules = await get_rules(session, MAX_FAILED_LOGIN_ATTEMPTS, LOCKOUT_DURATION_MINUTES)
     if account.failed_login_attempts >= rules[MAX_FAILED_LOGIN_ATTEMPTS]:
         account.locked_until = utcnow() + datetime.timedelta(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from sqlalchemy import ColumnElement, and_, func, or_, select
+from collections.abc import Collection
+
+from sqlalchemy import ARRAY, ColumnElement, Text, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account
@@ -23,6 +25,19 @@ async def get_account_by_employee_id(session: AsyncSession, employee_id: int) ->
 async def get_account_by_login(session: AsyncSession, login: str) -> Account | None:
     result = await session.execute(select(Account).where(Account.login == login))
     return result.scalar_one_or_none()
+
+
+async def emails_equal_to_service_logins(
+    session: AsyncSession, emails: Collection[str]
+) -> set[str]:
+    """Какие из `emails` без учёта регистра совпадают с чьим-либо `accounts.login` (`T-M1-70`).
+    Регистр приводит база с обеих сторон: у неё и у Python правила разные («İ»). `NUL` и суррогаты
+    вызывающий отсеивает сам: драйвер их не примет."""
+    if not emails:
+        return set()
+    email = func.unnest(cast(list(emails), ARRAY(Text))).column_valued("email")
+    taken = select(Account.id).where(func.lower(Account.login) == func.lower(email)).exists()
+    return set(await session.scalars(select(email).where(taken)))
 
 
 async def get_active_ldap_settings(session: AsyncSession) -> LdapSettings | None:

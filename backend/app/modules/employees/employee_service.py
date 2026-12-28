@@ -24,7 +24,10 @@ from app.models.department import Department
 from app.models.employee import Employee
 from app.modules.auth.password_policy import validate_password_strength
 from app.modules.auth.rbac import is_in_management_chain, list_subordinate_employee_ids
-from app.modules.auth.repository import get_account_by_employee_id
+from app.modules.auth.repository import (
+    emails_equal_to_service_logins,
+    get_account_by_employee_id,
+)
 from app.modules.balances.service import recalculate_balance, record_termination_closeout
 from app.modules.business_rules.business_day import business_today, business_zone
 from app.modules.business_rules.service import PASSWORD_MIN_LENGTH, get_int
@@ -40,6 +43,7 @@ from app.modules.employees.access_rights import (
 from app.modules.employees.unique_violations import (
     UniqueValueConflictError,
     email_conflict_message,
+    email_unavailable_reason,
     personnel_number_conflict_message,
     translate_unique_violation,
 )
@@ -258,6 +262,11 @@ async def _require_email_free(
         raise UniqueValueConflictError(email_conflict_message(email))
 
 
+async def _require_email_not_a_service_login(session: AsyncSession, email: str) -> None:
+    if await emails_equal_to_service_logins(session, [email]):
+        raise UniqueValueConflictError(f"email: {email_unavailable_reason(email)}")
+
+
 def _apply_card_fields(employee: Employee, payload: EmployeeCardFields) -> None:
     """Копирует девять общих полей карточки (`_CARD_FIELD_NAMES`) из
     тела запроса в ORM-объект — общая для `create_employee` (на новый,
@@ -273,6 +282,7 @@ async def create_employee(session: AsyncSession, payload: EmployeeCreate) -> Emp
         await _require_active_manager_reference(session, payload.manager_id)
     await _require_personnel_number_free(session, payload.personnel_number)
     await _require_email_free(session, payload.email)
+    await _require_email_not_a_service_login(session, payload.email)
 
     password_hash: str | None = None
     if payload.auth_type == "local":
@@ -440,6 +450,8 @@ async def update_employee(
         session, payload.personnel_number, exclude_employee_id=employee.id
     )
     await _require_email_free(session, payload.email, exclude_employee_id=employee.id)
+    if payload.email != employee.email:  # прежнее совпадение не должно запереть карточку
+        await _require_email_not_a_service_login(session, payload.email)
     await _apply_auth_type_change(session, account, payload)
 
     previous = {name: getattr(employee, name) for name in BALANCE_RECALCULATION_FIELDS}

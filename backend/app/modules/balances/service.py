@@ -6,7 +6,7 @@ T-M2-08, `FR-BAL-001`, `FR-BAL-002`, `FR-BAL-004`).
 
 ЕДИНСТВЕННОЕ МЕСТО ВЫЧИСЛЕНИЯ ОСТАТКА — `get_balance` ниже. Начисление
 (`T-M2-05`), перерасчёт (`T-M2-07`), эндпоинты (`T-M2-11`), отчёты
-(`T-M6-03`) и списание по заявке (`T-M3-34`) получают остаток только
+(`T-M6-03`) и списание по заявке (`record_usage`) получают остаток только
 через неё и свои события пишут только через функции этого модуля, а не
 собственной суммой по таблице и не прямой вставкой. Это свойство проверяет
 `tests/modules/balances/test_balance_journal_guard.py` (на таблицу
@@ -45,6 +45,10 @@ HR-число может быть меньше вычисленного, и то
 (`AccrualClosedError`). ГРАНИЦА: покрытие считается по ДЕЙСТВУЮЩЕЙ норме, а занесённое число —
 по норме на момент выгрузки; смена нормы посреди года (`T-M1-64`) складывает год из двух норм.
 
+СПИСАНИЕ ПО ЗАЯВКЕ (`FR-BAL-005`, `T-M3-34`). `record_usage` и `record_usage_reversal` зовёт одно
+место - согласование заявки (`requests/decision.py`), под замком строки сотрудника. Заявок этот
+модуль не читает: даты, количество и `id` передаёт вызывающий.
+
 ГРАНИЦА `FR-BAL-004` (правило 8). Критерий требует причину И запись в
 журнале аудита. Причину закрывает журнал событий (она обязательна на
 уровне БД и сервиса); `audit_log` появится в M6 (`T-M6-02`), и вторая
@@ -55,7 +59,7 @@ from __future__ import annotations
 
 import datetime
 import zoneinfo
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -69,6 +73,8 @@ from app.models.leave_balance_entry import (
     MANUAL_ADJUSTMENT,
     RECALCULATION,
     TERMINATION_CLOSEOUT,
+    USAGE,
+    USAGE_REVERSAL,
     LeaveBalanceEntry,
 )
 from app.models.leave_type import LeaveType
@@ -81,7 +87,11 @@ from app.modules.balances.accrual import (
     working_year_start_on,
     working_year_starts,
 )
-from app.modules.business_rules.business_day import business_date_of
+from app.modules.business_rules.business_day import (
+    business_date_of,
+    business_today,
+    business_zone,
+)
 from app.modules.business_rules.service import (
     ANNUAL_LEAVE_DAYS,
     MONTH_ROUNDING_THRESHOLD_DAYS,
@@ -122,6 +132,14 @@ ALREADY_ACCRUED_ENTRY_TYPES = (ACCRUAL, RECALCULATION)
 # смыслов наборы должны разойтись, а не тянуть друг друга. Примечание: у `recalculation` есть
 # автор (HR, поменявший дату приёма), но величину он не выбирал - её вывела арифметика.
 AUTOMATIC_ENTRY_TYPES = (ACCRUAL, RECALCULATION)
+
+# Как отказ в смене даты приёма называет события, которые ей мешают.
+_BLOCKING_NAMES = {
+    USAGE: "списание по заявке",
+    USAGE_REVERSAL: "возврат дней по заявке",
+    MANUAL_ADJUSTMENT: "корректировка",
+    INITIAL_IMPORT: "начальный остаток",
+}
 
 
 class BalanceEntryError(Exception):
@@ -457,6 +475,161 @@ async def import_initial_balance(
     await session.flush()
 
 
+async def record_usage(
+    session: AsyncSession,
+    *,
+    leave_request_id: int,
+    employee_id: int,
+    leave_type_id: int,
+    start_date: datetime.date,
+    end_date: datetime.date,
+    quantity: Decimal,
+    actor_account_id: int,
+) -> None:
+    """Списывает дни согласованного отсутствия (`FR-BAL-005/1`-`/3`): по событию `usage` на
+    затронутый рабочий год, сначала с самого раннего, где есть положительный остаток; превышение -
+    в год бизнес-дня. По виду без `balance_tracked` не делает ничего. Остаток на превышение не
+    проверяется: его подтвердили при подаче.
+
+    Вызывающий держит замок строки сотрудника и отвечает за то, что заявка - отсутствие. Второе
+    списание той же заявки отклоняет база. Только `flush`."""
+    if not await session.scalar(
+        select(LeaveType.balance_tracked).where(LeaveType.id == leave_type_id)
+    ):
+        return
+    zone = await business_zone(session)
+    today = await business_today(session, zone=zone)
+    await accrue_before_read(session, employee_id=employee_id, as_of=today, zone=zone)
+    hire_date, last_day = (
+        await session.execute(
+            select(Employee.hire_date, Employee.termination_date).where(Employee.id == employee_id)
+        )
+    ).one()
+    # Остаток уволенного - остаток на дату увольнения: шаги начисления позже неё в него не входят.
+    as_of = today if last_day is None else min(today, last_day)
+    by_year = await get_balances_by_working_year(session, employee_id, leave_type_id, as_of=as_of)
+    ends = await _working_year_ends(session, employee_id, leave_type_id)
+    taken: dict[datetime.date, Decimal] = {}
+    left = quantity
+    for year_start, available in sorted(by_year.items()):
+        if left > 0 and available > 0:
+            taken[year_start] = min(left, available)
+            left -= taken[year_start]
+    if left > 0:
+        year_start, year_end = working_year_containing(hire_date, max(as_of, hire_date))
+        ends.setdefault(year_start, year_end)
+        taken[year_start] = taken.get(year_start, Decimal(0)) + left
+    session.add_all(
+        LeaveBalanceEntry(
+            employee_id=employee_id,
+            leave_type_id=leave_type_id,
+            working_year_start=year_start,
+            working_year_end=ends[year_start],
+            entry_type=USAGE,
+            quantity=-days,
+            # Дни заняты сразу, а отсутствие задним числом - со своего начала.
+            entry_date=min(today, start_date),
+            reason=f"Согласовано отсутствие {_period(start_date, end_date)}",
+            actor_account_id=actor_account_id,
+            leave_request_id=leave_request_id,
+        )
+        for year_start, days in taken.items()
+    )
+    await session.flush()
+
+
+async def record_usage_reversal(
+    session: AsyncSession,
+    *,
+    leave_request_id: int,
+    start_date: datetime.date,
+    end_date: datetime.date,
+    transferred: bool,
+    actor_account_id: int,
+) -> None:
+    """Возвращает дни исходной заявки при согласовании её отмены или переноса (`FR-BAL-005/4`,
+    `/5`): зеркало записанных `usage` - те же годы и количества; ни остаток, ни нынешний признак
+    вида не читаются. Списаний нет (вид без остатка, заявка согласована до `0018`) - ничего.
+    `start_date`, `end_date` - даты исходной, для причины. Замок и `flush` - как у `record_usage`.
+
+    Дата - бизнес-день, у уволенного не позже даты увольнения, но не раньше даты списания: иначе при
+    увольнении задним числом остаток на дату увольнения получил бы дни, которых не терял."""
+    charged = list(
+        await session.scalars(
+            select(LeaveBalanceEntry)
+            .where(
+                LeaveBalanceEntry.leave_request_id == leave_request_id,
+                LeaveBalanceEntry.entry_type == USAGE,
+            )
+            .order_by(LeaveBalanceEntry.working_year_start)
+        )
+    )
+    if not charged:
+        return
+    day = await business_today(session)
+    last_day = await session.scalar(
+        select(Employee.termination_date).where(Employee.id == charged[0].employee_id)
+    )
+    if last_day is not None:
+        day = min(day, last_day)
+    action = "Согласован перенос" if transferred else "Согласована отмена"
+    session.add_all(
+        LeaveBalanceEntry(
+            employee_id=usage.employee_id,
+            leave_type_id=usage.leave_type_id,
+            working_year_start=usage.working_year_start,
+            working_year_end=usage.working_year_end,
+            entry_type=USAGE_REVERSAL,
+            quantity=-usage.quantity,
+            entry_date=max(day, usage.entry_date),
+            reason=f"{action} отсутствия {_period(start_date, end_date)}",
+            actor_account_id=actor_account_id,
+            leave_request_id=leave_request_id,
+        )
+        for usage in charged
+    )
+    await session.flush()
+
+
+def _period(start_date: datetime.date, end_date: datetime.date) -> str:
+    return f"{start_date:%d.%m.%Y} - {end_date:%d.%m.%Y}"
+
+
+async def _working_year_ends(
+    session: AsyncSession, employee_id: int, leave_type_id: int
+) -> dict[datetime.date, datetime.date]:
+    """Конец каждого рабочего года, в котором есть события (самый поздний, как в
+    `recalculate_balance`). Из журнала, а не из даты приёма: у неосновного вида год мог остаться от
+    прежней даты."""
+    rows = await session.execute(
+        select(
+            LeaveBalanceEntry.working_year_start, func.max(LeaveBalanceEntry.working_year_end)
+        )
+        .where(
+            LeaveBalanceEntry.employee_id == employee_id,
+            LeaveBalanceEntry.leave_type_id == leave_type_id,
+        )
+        .group_by(LeaveBalanceEntry.working_year_start)
+    )
+    return {year_start: year_end for year_start, year_end in rows}
+
+
+async def charged_requests(
+    session: AsyncSession, request_ids: Collection[int], *, as_of: datetime.date
+) -> set[int]:
+    """Какие из заявок списаны с остатка на дату `as_of` (`FR-EMP-004/13`). Списание с более
+    поздней датой в этот остаток не входит и здесь не считается."""
+    return set(
+        await session.scalars(
+            select(LeaveBalanceEntry.leave_request_id).where(
+                LeaveBalanceEntry.leave_request_id.in_(request_ids),
+                LeaveBalanceEntry.entry_type == USAGE,
+                LeaveBalanceEntry.entry_date <= as_of,
+            )
+        )
+    )
+
+
 async def record_termination_closeout(
     session: AsyncSession,
     *,
@@ -518,11 +691,12 @@ async def count_entries_after_date(
     ленивое начисление писалось до сегодняшнего дня, поэтому при увольнении ЗАДНИМ числом шаги
     начисления после даты остаются в журнале: `accrual` там возможен и бывает (прогон: шаг
     30.11.2026 при дате увольнения 02.11.2026), как и закрывающие его `recalculation`. Возможны
-    также `manual_adjustment` (корректировка работающего, датированная бизнес-днём) и
-    `initial_import` (дата импорта - бизнес-день). `usage`/`usage_reversal` пишет M3
-    (`T-M3-34`), сегодня их никто не пишет; `termination_closeout` датирован ровно датой
-    увольнения, не позже. Считаются `manual_adjustment`, `initial_import` и будущие
-    `usage`/`usage_reversal`; `accrual` и `recalculation` исключены (раздел 13 п. 46): иначе
+    также `manual_adjustment` (корректировка работающего, датированная бизнес-днём),
+    `initial_import` (дата импорта - бизнес-день), `usage` и `usage_reversal` (отпуск согласован
+    или отменён позже даты увольнения, оформленного задним числом); `termination_closeout`
+    датирован ровно датой увольнения, не позже. Списание и его возврат, оба позже даты, - ДВА
+    события, хотя в сумме дают ноль. Считаются все, кроме автоматических: `accrual` и
+    `recalculation` исключены (раздел 13 п. 46), иначе
     предупреждение срабатывало бы при любом увольнении задним числом, где шаг начисления попал
     в окно между датой и сегодняшним днём, и стало бы рутинным."""
     return int(
@@ -914,9 +1088,9 @@ async def recalculate_balance(
     есть событие, внесённое человеком против конкретного года
     (`manual_adjustment`, `initial_import`) или иное, кроме `accrual`/
     `recalculation` - переатрибуция перестаёт быть арифметикой, угадывать нельзя.
-    Дата приёма исправляется после разбора этих событий. Событий `usage` пока нет
-    (модуль заявок - M3); как относить их к годам при смене даты, не решено
-    (`T-M3-36`).
+    Списание согласованного отпуска (`usage`) - обычный случай такого отказа, и отмена отпуска
+    его не снимает: событие остаётся в журнале. Как относить списания к годам при смене даты, не
+    решено (`T-M3-36`).
 
     Сотрудник без событий основного вида - пусто: начислять по нему будет
     ленивое начисление при чтении (`T-M2-19`). Дата приёма не менялась - пусто.
@@ -1046,14 +1220,14 @@ async def recalculate_balance(
     ]
     if blocking:
         listed = "; ".join(
-            f"{event.entry_type} {event.quantity} от {event.entry_date:%d.%m.%Y} "
-            f"(рабочий год с {event.working_year_start:%d.%m.%Y})"
+            f"{_BLOCKING_NAMES.get(event.entry_type, event.entry_type)} {event.quantity} от "
+            f"{event.entry_date:%d.%m.%Y} (рабочий год с {event.working_year_start:%d.%m.%Y})"
             for event in blocking
         )
         raise BalanceConflictError(
-            "Дату приёма нельзя изменить автоматически: в рабочих годах, которых при новой "
-            f"дате не существует, есть события, внесённые против конкретного года: {listed}. "
-            "Разберитесь с ними и повторите."
+            "Дату приёма изменить нельзя: она сдвинет рабочие годы сотрудника, а к прежним годам "
+            f"уже отнесены записи остатка: {listed}. Переносить такие записи на новые рабочие "
+            "годы Система пока не умеет, и отмена отпуска их не убирает. Карточка не изменена."
         )
 
     closed: dict[datetime.date, Decimal] = {}
@@ -1219,8 +1393,9 @@ async def forecast_accrual(
     появления карточки, закрытие начальным остатком, остановка на дате увольнения,
     `excluded_days` = 0 (`T-M3-37`). Прогноз остатка = записанное + это; журнал не меняется.
 
-    ГРАНИЦЫ: учитывает ТОЛЬКО начисление (заявок и графика в Системе нет, M3-M4; подпись на
-    экране говорит это прямо); перенос остатка между годами не участвует (`carry_over_policy`,
+    ГРАНИЦЫ: прибавляет ТОЛЬКО начисление; согласованные отпуска уже внутри записанного (списание
+    не датируется позже бизнес-дня), дни на согласовании и график не вычтены (подпись на экране
+    говорит это прямо); перенос остатка между годами не участвует (`carry_over_policy`,
     `T-M3-30`); вызывать для даты позже бизнес-дня, для прошлой даты записанное не меняется и
     прогнозом не называется. Дату дальше предела горизонта (`FORECAST_HORIZON_YEARS`) отсекает
     вызывающий: функция сама её не проверяет. Стоимость определяется СТАЖЕМ сотрудника (числом

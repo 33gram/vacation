@@ -185,7 +185,7 @@ async def test_fr_bal_003_a_refusal_of_the_recalculation_is_a_409_and_writes_no_
 
     # Конфликт с уже записанными событиями - 409 (правило кодов отказа, `CLAUDE.md`).
     assert response.status_code == 409
-    assert "manual_adjustment" in response.json()["detail"]
+    assert "корректировка 3.00" in response.json()["detail"]
     assert len(await _events(db_session, employee.id)) == before
     # Узкое утверждение, которое тест МОЖЕТ проверить: `commit` не вызывался. Что
     # правка карточки не сохраняется, обеспечивает закрытие сессии без фиксации

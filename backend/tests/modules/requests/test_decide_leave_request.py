@@ -677,8 +677,9 @@ async def test_fr_appr_001_6_the_past_start_does_not_stop_a_leave_or_a_cancellat
 # --- граница --------------------------------------------------------------------------------------
 
 
-async def test_known_boundary_an_approved_request_does_not_reduce_the_balance(world) -> None:
-    """До `T-M3-34`: резерв снят, списания нет, и те же дни можно запросить ещё раз."""
+async def test_an_approved_request_reduces_the_balance_at_once(world) -> None:
+    """`FR-BAL-005/1` через API: резерв снят, дни списаны, и запросить их ещё раз нельзя. Правила
+    списания - `test_leave_usage.py`."""
     ctx = await make_ctx(world.session)
     kind = await make_kind(world.session)
     await give_balance(world.session, ctx, kind, 14)
@@ -696,8 +697,10 @@ async def test_known_boundary_an_approved_request_does_not_reduce_the_balance(wo
         f"/api/employees/{ctx.employee_id}/balances", headers=world.headers["hr"]
     )
     [block] = [b for b in response.json()["balances"] if b["leave_type_id"] == kind.id]
-    assert (float(block["reserved_by_requests"]), float(block["total_balance"])) == (0, 14)
-    assert (await world.submit(target="ctx", code=kind.code, start=END + DAY)).status_code == 201
+    assert (float(block["reserved_by_requests"]), float(block["total_balance"])) == (0, 0)
+    [event] = [e for e in block["history"] if e["entry_type"] == "usage"]
+    assert event["reason"] == f"Согласовано отсутствие {START:%d.%m.%Y} - {END:%d.%m.%Y}"
+    assert (await world.submit(target="ctx", code=kind.code, start=END + DAY)).status_code == 409
 
 
 async def test_known_boundary_a_sick_leave_is_approved_without_the_document_number(world) -> None:

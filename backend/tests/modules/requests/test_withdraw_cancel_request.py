@@ -779,7 +779,7 @@ async def test_approving_the_cancellation_supersedes_the_original(db_session) ->
     await db_session.refresh(original)
     assert original.status == "superseded"
     assert cancellation.status == "approved"  # сама связанная остаётся согласованной
-    # возврат дней - T-M3-34, здесь журнал не пишется
+    # возврат дней пишет согласование (`decision.py`), здесь журнал не пишется
     entries = await db_session.scalar(
         select(func.count()).select_from(LeaveBalanceEntry).where(
             LeaveBalanceEntry.entry_type == "usage_reversal"

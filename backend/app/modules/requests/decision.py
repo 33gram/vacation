@@ -12,9 +12,9 @@
 проверки, действие не остановят.
 
 ПЕРЕХОД заявки в `approved` - одно место в `approve_leave_request`. Там же, в этой транзакции и под
-этими замками, `T-M3-34` пишет списание `usage` (и возврат дней исходной), а `T-M3-09` перед ним
-отказывает без обязательных реквизитов документа. ГРАНИЦА до `T-M3-34`: дни не списываются, а
-резерв держится только за `pending`, поэтому согласованная заявка остатка не уменьшает.
+этими замками: замещение исходной, возврат её дней и списание новых (`FR-BAL-005`, `plan.md` §4,
+«Списание и возврат дней»). `T-M3-09` будет перед ним отказывать без обязательных реквизитов
+документа.
 
 Транзакция и `commit` - на вызывающем. Отказы сервиса (`LeaveRequestError`) идут до записи.
 `SupersedeError` - ошибка программы или данных, а не отказ - возникает ПОСЛЕ `flush` шага и статуса:
@@ -44,7 +44,7 @@ from app.models.leave_request import (
     LeaveRequest,
 )
 from app.modules.approvals.step_right import can_close_step, current_step_id
-from app.modules.balances.service import lock_employee
+from app.modules.balances.service import lock_employee, record_usage, record_usage_reversal
 from app.modules.business_rules.business_day import business_today
 from app.modules.requests.reading import can_view_request
 from app.modules.requests.service import (
@@ -92,7 +92,8 @@ async def approve_leave_request(
     now: datetime.datetime | None = None,
 ) -> LeaveRequest:
     """Закрывает текущий шаг. Не последний - следующий становится текущим; последний - заявка
-    согласована, а исходная связанной замещена. П. 69 и 70 проверяются на КАЖДОМ шаге."""
+    согласована, исходная связанной замещена, дни списаны и возвращены. П. 69 и 70 проверяются на
+    КАЖДОМ шаге."""
     comment = _clean_comment(comment) or None
     opened = await _open_step(session, request_id, actor, step_order)
     request, original = opened.request, opened.original
@@ -112,6 +113,26 @@ async def approve_leave_request(
     await session.flush()
     if original is not None:
         await supersede_original_request(session, request)
+        # Возврат раньше списания: дни переноса берутся из остатка, в который исходные вернулись.
+        await record_usage_reversal(
+            session,
+            leave_request_id=original.id,
+            start_date=original.start_date,
+            end_date=original.end_date,
+            transferred=request.related_kind == RELATED_TRANSFER,
+            actor_account_id=actor.id,
+        )
+    if request.is_absence:
+        await record_usage(
+            session,
+            leave_request_id=request.id,
+            employee_id=request.employee_id,
+            leave_type_id=request.leave_type_id,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            quantity=request.quantity,
+            actor_account_id=actor.id,
+        )
     return request
 
 

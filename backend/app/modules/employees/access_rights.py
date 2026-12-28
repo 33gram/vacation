@@ -1,6 +1,6 @@
-"""Кто меняет доступ чужой учётной записи и кто увольняет (`T-M1-68`, `FR-AUTH-002/16`-`/17`,
+"""Кто меняет доступ чужой учётной записи и кто увольняет (`T-M1-68`, `FR-AUTH-002/16`-`/18`,
 `FR-EMP-004/12`; `plan.md` §5.1, «Доступ чужой учётной записи»; `requirements.md` раздел 13
-п. 73-75).
+п. 73-76).
 
 Правило по ролям - только здесь: его зовут сервис карточки и ответ карточки (признаки
 `can_change_access`, `can_deactivate`). Кто вообще правит карточки, решает `require_roles` роутера.
@@ -10,12 +10,11 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account
 from app.models.employee import Employee
-from app.modules.auth.repository import account_acts
+from app.modules.auth.repository import acting_system_admins
 from app.schemas.employee import EmployeeUpdate
 
 logger = logging.getLogger(__name__)
@@ -41,7 +40,7 @@ class DeactivationForbiddenError(Exception):
 
 
 class LastSystemAdminError(Exception):
-    """409: увольняемый - последний действующий системный администратор."""
+    """409: не останется действующего системного администратора или такого же с локальным входом."""
 
 
 def may_change_access(actor: Account, account: Account) -> bool:
@@ -99,19 +98,31 @@ async def require_deactivation(session: AsyncSession, actor: Account, account: A
         raise DeactivationForbiddenError(
             "Системного администратора увольняет только системный администратор."
         )
+    await _require_admins_left(session, account, dismissal=True)
+
+
+async def require_local_admin_left(
+    session: AsyncSession, account: Account, payload: EmployeeUpdate
+) -> None:
+    """`FR-AUTH-002/18` для перехода на LDAP. Зовётся под `lock_management_chain`, как и увольнение:
+    `update_employee` берёт его при любом `auth_type = ldap`."""
+    if account.auth_type == "local" and payload.auth_type == "ldap":
+        await _require_admins_left(session, account, dismissal=False)
+
+
+async def _require_admins_left(session: AsyncSession, account: Account, *, dismissal: bool) -> None:
+    """Кто останется, если `account` перестанет быть действующим администратором (`dismissal`) или
+    администратором с локальным входом. Недействующая запись ничего не отнимает."""
     if account.role != SYSTEM_ADMIN:
         return
-    another = (
-        select(Account.id)
-        .outerjoin(Employee, Employee.id == Account.employee_id)
-        .where(
-            Account.role == SYSTEM_ADMIN,
-            Account.id != account.id,
-            account_acts(Account, Employee),
-        )
-        .limit(1)
-    )
-    if await session.scalar(another) is None:
+    others = await acting_system_admins(session)
+    own_auth_type = others.pop(account.id, None)
+    if dismissal and own_auth_type is not None and not others:
         raise LastSystemAdminError(
             "Это последний действующий системный администратор: сначала нужен другой."
+        )
+    if own_auth_type == "local" and "local" not in others.values():
+        raise LastSystemAdminError(
+            ("" if dismissal else "auth_type: ")
+            + "Сначала нужен другой действующий системный администратор с локальным входом."
         )

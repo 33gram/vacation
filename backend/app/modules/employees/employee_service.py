@@ -35,6 +35,7 @@ from app.modules.employees.access_rights import (
     may_deactivate,
     require_access_change,
     require_deactivation,
+    require_local_admin_left,
 )
 from app.modules.employees.unique_violations import (
     UniqueValueConflictError,
@@ -385,8 +386,8 @@ async def update_employee(
     остатка модуль обращается только через функции `balances`.
 
     Право менять способ входа, пароль и e-mail (`access_rights`) проверяется первым после «сотрудник
-    найден», до любой записи. Замки: цепочка подчинения (если в запросе есть руководитель) ->
-    учётная запись -> сотрудник; тот же порядок у `deactivate_employee`, импорт и
+    найден», до любой записи. Замки: цепочка подчинения (если в запросе есть руководитель или вход
+    через LDAP) -> учётная запись -> сотрудник; тот же порядок у `deactivate_employee`, импорт и
     `update_department` берут цепочку до записи строк."""
     employee = await session.get(Employee, employee_id)
     if employee is None:
@@ -399,7 +400,9 @@ async def update_employee(
     if account is None:
         raise ValueError(f"У сотрудника {employee_id} нет привязанной учётной записи")
 
-    if payload.manager_id is not None:
+    # LDAP: переход может лишить Систему последнего локального администратора (`FR-AUTH-002/18`).
+    # Роль здесь ещё не под замком, поэтому в условие не входит.
+    if payload.manager_id is not None or payload.auth_type == "ldap":
         await lock_management_chain(session)
     # Роль и прежние значения - под замком строк, которые меняются: иначе устаревший e-mail из
     # запроса сошёл бы за прежний. Нужен именно `refresh`: `session.get(..., with_for_update=True)`
@@ -408,6 +411,7 @@ async def update_employee(
     await session.refresh(employee, with_for_update=True)
     access_fields = changed_access_fields(employee, account, payload)
     require_access_change(actor, account, access_fields)
+    await require_local_admin_left(session, account, payload)
     actor_account_id = actor.id
 
     # `FR-EMP-004/3`, второй путь к инварианту «дата увольнения не раньше даты приёма» (ревью

@@ -64,6 +64,21 @@ async def test_recreates_when_existing_system_admin_is_inactive(db_session) -> N
     assert bootstrap_account is not None
 
 
+async def test_recreates_when_the_only_system_admin_is_dismissed(db_session) -> None:
+    """«Действующий» - общее определение: запись включена, но карточка уволена."""
+    employee = await make_employee(
+        db_session, email="sysadmin4@company.local", employment_status="terminated"
+    )
+    await make_account(
+        db_session, employee_id=employee.id, auth_type="ldap", role="system_admin", is_active=True
+    )
+
+    await ensure_bootstrap_admin(db_session)
+
+    login = get_settings().bootstrap_admin_login
+    assert await get_account_by_login(db_session, login) is not None
+
+
 async def test_raises_when_bootstrap_password_exceeds_byte_limit(
     db_session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

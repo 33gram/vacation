@@ -31,19 +31,24 @@ async def get_active_ldap_settings(session: AsyncSession) -> LdapSettings | None
 
 
 def account_acts(account: type[Account], card: type[Employee]) -> ColumnElement[bool]:
-    """«Действующий» - одно определение на согласование (`approvals/step_right.py`) и на последнего
-    системного администратора (`employees/access_rights.py`): запись включена, карточка, если она
-    есть, не уволена. Наличие записи обеспечивает соединение с ней."""
+    """«Действующий» - одно определение на согласование (`approvals/step_right.py`) и на системных
+    администраторов (`acting_system_admins` ниже): запись включена, карточка, если она есть, не
+    уволена. Наличие записи обеспечивает соединение с ней."""
     return and_(account.is_active, or_(card.id.is_(None), card.employment_status == "active"))
 
 
-async def count_active_system_admins(session: AsyncSession) -> int:
-    result = await session.execute(
-        select(func.count())
-        .select_from(Account)
-        .where(Account.role == "system_admin", Account.is_active.is_(True))
+async def acting_system_admins(session: AsyncSession) -> dict[int, str]:
+    """`id` действующих системных администраторов и их способ входа, со служебными записями."""
+    rows = await session.execute(
+        select(Account.id, Account.auth_type)
+        .outerjoin(Employee, Employee.id == Account.employee_id)
+        .where(Account.role == "system_admin", account_acts(Account, Employee))
     )
-    return result.scalar_one()
+    return {row.id: row.auth_type for row in rows}
+
+
+async def count_active_system_admins(session: AsyncSession) -> int:
+    return len(await acting_system_admins(session))
 
 
 SYSTEM_AUTHOR_LABEL = "Система"

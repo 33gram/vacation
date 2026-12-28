@@ -181,7 +181,7 @@ async def update_employee(
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except AccessChangeForbiddenError as exc:
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
-    except (BalanceConflictError, UniqueValueConflictError) as exc:
+    except (BalanceConflictError, LastSystemAdminError, UniqueValueConflictError) as exc:
         # 409: правка конфликтует с уже записанными событиями журнала (правило кодов
         # отказа, `CLAUDE.md`) - тот же класс, что дубль уникального поля.
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc

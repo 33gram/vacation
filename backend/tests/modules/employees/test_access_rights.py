@@ -271,6 +271,64 @@ async def test_fr_emp_004_12_the_last_acting_system_admin_stays(world, other) ->
     assert await world.stored("sysadmin") == before
 
 
+LOCAL_FIRST = "Сначала нужен другой действующий системный администратор с локальным входом."
+
+
+async def _switch_or_dismiss(world, action: str, who: str, whose: str):
+    if action == "dismiss":
+        return await world.dismiss(who, whose)
+    return await world.put(who, whose, auth_type="ldap")
+
+
+@pytest.mark.parametrize("action", ["dismiss", "to ldap"])
+async def test_fr_auth_002_18_an_administrator_with_a_local_login_always_stays(
+    world, action
+) -> None:
+    """`FR-AUTH-002/18`: второй администратор действует, но входит через каталог, а служебная запись
+    отключена. Право по-прежнему раньше: HR получает 403."""
+    world.accounts["hr2"].role, world.accounts["hr2"].auth_type = "system_admin", "ldap"
+    world.accounts["service"].is_active = False
+    await world.session.commit()
+    before = await world.stored("sysadmin")
+
+    by_self = await _switch_or_dismiss(world, action, "sysadmin", "sysadmin")
+    by_other = await _switch_or_dismiss(world, action, "hr2", "sysadmin")
+    by_hr = await _switch_or_dismiss(world, action, "hr", "sysadmin")
+
+    assert (by_self.status_code, by_other.status_code, by_hr.status_code) == (409, 409, 403)
+    prefix = "" if action == "dismiss" else "auth_type: "
+    assert by_self.json()["detail"] == by_other.json()["detail"] == prefix + LOCAL_FIRST
+    assert await world.stored("sysadmin") == before
+
+
+@pytest.mark.parametrize("action", ["dismiss", "to ldap"])
+async def test_fr_auth_002_18_the_service_account_without_a_card_counts(world, action) -> None:
+    response = await _switch_or_dismiss(world, action, "sysadmin", "sysadmin")
+
+    assert response.status_code == 200, response.text
+
+
+async def test_fr_auth_002_18_does_not_hold_those_who_are_not_the_local_administrator(
+    world,
+) -> None:
+    """Локального администратора нет вовсе: администратор каталога увольняется, пока есть другой, а
+    запись уволенного администратора и чужая роль переводятся на LDAP."""
+    for name in ("sysadmin", "hr2"):
+        world.accounts[name].role, world.accounts[name].auth_type = "system_admin", "ldap"
+    world.accounts["service"].is_active = False
+    world.accounts["boss"].role = "system_admin"
+    world.cards["boss"].employment_status = "terminated"
+    world.cards["worker"].manager_id = None
+    await world.session.commit()
+
+    dismissed_one = await world.put("sysadmin", "boss", auth_type="ldap")
+    accountant = await world.put("sysadmin", "accountant", auth_type="ldap")
+    gone = await world.dismiss("sysadmin", "hr2")
+    last = await world.dismiss("sysadmin", "sysadmin")
+
+    assert [r.status_code for r in (dismissed_one, accountant, gone, last)] == [200, 200, 200, 409]
+
+
 # --- журнал сервера -------------------------------------------------------------------------------
 
 

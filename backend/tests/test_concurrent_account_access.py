@@ -3,6 +3,8 @@
 действует и не коммитит, B по `pg_blocking_pids` ждёт именно A, A коммитит.
 
 - два администратора увольняют друг друга: второй видит, что стал последним, и получает отказ;
+- два администратора с локальным входом переходят на LDAP, или один переходит, а другого увольняют:
+  второй видит, что локальный вход остался только у него (`FR-AUTH-002/18`);
 - HR отправил карточку с прежними значениями, а e-mail, способ входа или роль за это время сменили:
   сравнение и роль берутся под замком, поэтому старый e-mail не возвращается как «прежний»."""
 
@@ -114,6 +116,26 @@ class World:
 
         return act
 
+    def to_ldap(self, whose: str):
+        payload = EmployeeUpdate(
+            **card(self.cards[whose], self.accounts[whose], auth_type="ldap")
+        )
+
+        async def act(session) -> None:
+            actor = await session.get_one(Account, self.accounts[whose].id)
+            await update_employee(session, self.cards[whose].id, payload, actor=actor)
+
+        return act
+
+    async def change(self, *names: str, **values: object) -> None:
+        async with self.factory() as session:
+            for name in names:
+                account = await session.get_one(Account, self.accounts[name].id)
+                for field, value in values.items():
+                    setattr(account, field, value)
+                    setattr(self.accounts[name], field, value)
+            await session.commit()
+
 
 @pytest.fixture(name="world")
 async def world_fixture():
@@ -135,6 +157,22 @@ async def test_two_system_admins_do_not_dismiss_each_other(world) -> None:
 
     async with world.factory() as session:
         assert (await session.get_one(Account, world.accounts["admin"].id)).is_active
+
+
+@pytest.mark.parametrize("order", ["both to ldap", "ldap, dismissal", "dismissal, ldap"])
+async def test_two_local_administrators_do_not_leave_together(world, order) -> None:
+    """Третий администратор входит через каталог: без него сработало бы правило последнего."""
+    await world.change("admin", "admin2", auth_type="local")
+    await world.change("hr", role="system_admin")
+    switch, dismiss = world.to_ldap("admin"), world.dismiss("hr", "admin2")
+    first, second = {
+        "both to ldap": (switch, world.to_ldap("admin2")),
+        "ldap, dismissal": (switch, dismiss),
+        "dismissal, ldap": (dismiss, switch),
+    }[order]
+
+    with pytest.raises(LastSystemAdminError, match="с локальным входом"):
+        await world.race(first, second)
 
 
 @pytest.mark.parametrize("changed", ["email", "role"])

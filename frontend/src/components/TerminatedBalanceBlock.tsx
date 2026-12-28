@@ -11,6 +11,7 @@ import {
   type LeaveTypeBalance,
 } from "../entities/balance";
 import { BalancesLoadError, useMyBalancesQuery } from "../entities/useMyBalancesQuery";
+import { AbsencesAfterTerminationAlert } from "./AbsencesAfterTerminationAlert";
 
 function isNegative(value: string): boolean {
   // Строковая проверка знака, без арифметики над остатком (`FR-BAL-002`: считает сервер).
@@ -84,10 +85,13 @@ export function TerminatedBalanceBlock({
     const balances = data?.balances ?? [];
     if (!data || balances.length === 0) {
       return (
-        <EmptyState
-          title="Остатков нет"
-          description="По карточке нет видов отпуска, по которым ведётся остаток."
-        />
+        <>
+          <AbsencesAfterTerminationAlert absences={data?.absences_after_termination} />
+          <EmptyState
+            title="Остатков нет"
+            description="По карточке нет видов отпуска, по которым ведётся остаток."
+          />
+        </>
       );
     }
     const [first] = balances;
@@ -102,7 +106,7 @@ export function TerminatedBalanceBlock({
             type="warning"
             showIcon
             message="Дата увольнения ещё не наступила: остаток расчётный"
-            description="Учтено только начисление по действующим правилам; расчётные числа в журнал не записаны."
+            description="К записанному остатку, из которого согласованные отпуска уже вычтены, прибавлено только начисление по действующим правилам; расчётные числа в журнал не записаны."
           />
         ) : data.has_termination_closeout === true ? (
           <Alert
@@ -125,6 +129,7 @@ export function TerminatedBalanceBlock({
             description="Исправление - ручная корректировка остатка с датой не позже даты увольнения."
           />
         )}
+        <AbsencesAfterTerminationAlert absences={data.absences_after_termination} />
         {balances.some((balance) => isNegative(balance.total_balance)) && (
           <Alert
             type="warning"

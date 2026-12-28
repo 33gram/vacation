@@ -9,12 +9,13 @@ import { detailText } from "../api/errors";
 import { formatDate } from "../app/format";
 import { ErrorLoadingState, LoadingState } from "../app/states";
 import { useBusinessDay } from "../app/useBusinessDay";
+import { AbsencesAfterTerminationAlert } from "../components/AbsencesAfterTerminationAlert";
 import { EmployeeForm } from "../components/EmployeeForm";
 import type { EmployeeFormValues } from "../components/EmployeeForm";
 import { parseEmployeeFormError } from "../components/employeeFormError";
 import type { EmployeeFormSubmitError } from "../components/employeeFormError";
 import { TerminatedBalanceBlock } from "../components/TerminatedBalanceBlock";
-import { lateEventsWarning } from "../entities/balance";
+import { lateEventsWarning, type AbsenceAfterTermination } from "../entities/balance";
 import { departmentNameById } from "../entities/department";
 import {
   AUTH_TYPE_LABELS,
@@ -77,6 +78,7 @@ export function EmployeeCardPage() {
   // Предупреждение `FR-EMP-004/11` из ответа деактивации: окно закрывается, а это остаётся над
   // карточкой, пока его не закроют (деактивация прошла, отказа нет).
   const [deactivateWarning, setDeactivateWarning] = useState<string | null>(null);
+  const [leftAbsences, setLeftAbsences] = useState<readonly AbsenceAfterTermination[]>();
   const [deactivating, setDeactivating] = useState(false);
 
   const employeeQuery = useEmployeeQuery(employeeId);
@@ -168,11 +170,16 @@ export function EmployeeCardPage() {
       return;
     }
 
-    // В кэш карточки уходит сама карточка, без поля предупреждения.
-    const { events_after_termination: lateEvents, ...card } = data;
+    // В кэш карточки уходит сама карточка, без полей предупреждений.
+    const {
+      events_after_termination: lateEvents,
+      absences_after_termination: absences,
+      ...card
+    } = data;
     await queryClient.setQueryData(["employee", employeeId], card);
     await queryClient.invalidateQueries({ queryKey: ["employees"] });
     setDeactivateWarning(lateEventsWarning(lateEvents));
+    setLeftAbsences(absences);
     setIsDeactivateModalOpen(false);
   };
 
@@ -236,6 +243,11 @@ export function EmployeeCardPage() {
           onClose={() => setDeactivateWarning(null)}
         />
       )}
+      <AbsencesAfterTerminationAlert
+        absences={leftAbsences}
+        onClose={() => setLeftAbsences(undefined)}
+        style={{ marginTop: 16 }}
+      />
 
       {isEditing ? (
         <div style={{ marginTop: 24, maxWidth: 480 }}>

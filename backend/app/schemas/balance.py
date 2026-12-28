@@ -76,6 +76,16 @@ class LeaveTypeBalanceOut(BaseModel):
     accrual_years: list[AccrualYearOut]  # по возрастанию начала года
 
 
+class AbsenceAfterTermination(BaseModel):
+    """Согласованное отсутствие, которое заканчивается позже даты увольнения и не отменено."""
+
+    request_id: int
+    leave_type_name: str
+    start_date: datetime.date
+    end_date: datetime.date
+    charged: bool = Field(description="Списано ли с остатка на дату увольнения.")
+
+
 class EmployeeBalancesOut(BaseModel):
     employee_id: int
     as_of: datetime.date
@@ -100,6 +110,8 @@ class EmployeeBalancesOut(BaseModel):
     # позже даты увольнения и в остаток на неё НЕ входят (`FR-EMP-004/11`); 0 - таких нет или
     # сотрудник не уволен.
     events_after_termination: int
+    # Согласованные отсутствия, которые заканчиваются позже даты увольнения (`FR-EMP-004/13`).
+    absences_after_termination: list[AbsenceAfterTermination]
     balances: list[LeaveTypeBalanceOut]
 
 

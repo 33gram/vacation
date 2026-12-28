@@ -43,6 +43,7 @@ from app.modules.employees.access_rights import (
 from app.modules.employees.import_parsing import ImportFileError, parse_import_file
 from app.modules.employees.import_service import import_employees
 from app.modules.employees.unique_violations import UniqueValueConflictError
+from app.modules.requests.after_termination import absences_after_termination
 from app.schemas.employee import (
     EmployeeCreate,
     EmployeeDeactivate,
@@ -219,4 +220,10 @@ async def deactivate_employee(
     # события позже даты увольнения только называются; ту же функцию зовёт ответ остатка.
     # `termination_date` у только что уволенного задан всегда.
     late = await count_entries_after_date(session, employee.id, employee.termination_date)
-    return EmployeeDeactivateOut(**card.model_dump(), events_after_termination=late)
+    # `FR-EMP-004/13` (п. 81): согласованное раньше уже видно, более позднее отклонит п. 69.
+    absences = await absences_after_termination(session, employee.id, employee.termination_date)
+    return EmployeeDeactivateOut(
+        **card.model_dump(),
+        events_after_termination=late,
+        absences_after_termination=absences,
+    )

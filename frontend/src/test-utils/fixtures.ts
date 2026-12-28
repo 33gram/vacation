@@ -143,6 +143,7 @@ export function balancesResponse(
     capped_at_termination: false,
     has_termination_closeout: false,
     events_after_termination: 0,
+    absences_after_termination: [],
     balances,
     ...overrides,
   };

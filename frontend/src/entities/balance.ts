@@ -5,6 +5,7 @@ import type { Unit } from "./leaveType";
 export type EmployeeBalances = components["schemas"]["EmployeeBalancesOut"];
 export type LeaveTypeBalance = components["schemas"]["LeaveTypeBalanceOut"];
 export type BalanceEntry = components["schemas"]["BalanceEntryOut"];
+export type AbsenceAfterTermination = components["schemas"]["AbsenceAfterTermination"];
 export type AccrualYear = components["schemas"]["AccrualYearOut"];
 
 // ОДИН псевдоним `Unit` на фронтенде - из `leaveType.ts`: на бэкенде схема остатка берёт `Unit`
@@ -40,8 +41,8 @@ export type EntryType = BalanceEntry["entry_type"];
 // для несуществующего типа - тоже ("Object literal may only specify known properties").
 const ENTRY_TYPE_LABELS: Record<EntryType, string> = {
   accrual: "Начисление",
-  usage: "Списание",
-  usage_reversal: "Возврат при отмене",
+  usage: "Списание по заявке",
+  usage_reversal: "Возврат дней", // при отмене и при переносе: что именно, говорит причина
   manual_adjustment: "Корректировка HR",
   recalculation: "Пересчёт",
   initial_import: "Начальный остаток",

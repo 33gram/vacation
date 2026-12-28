@@ -41,7 +41,7 @@ from app.modules.requests.service import (
 from app.modules.requests.transfer import create_transfer_request
 from app.modules.requests.withdrawal import cancel_leave_request
 from app.schemas.leave_request import LeaveRequestCreate, LeaveTransferCreate
-from tests.modules.auth.factories import make_account
+from tests.modules.auth.factories import bearer_header, make_account
 from tests.modules.requests.helpers import kind_by_code, load_calendar, make_ctx, make_kind
 
 D = datetime.date
@@ -698,3 +698,71 @@ async def test_the_journal_agrees_with_the_requests(case, seed) -> None:
     assert {"submit", "approve", "cancel"} <= done  # не выродилась в одни отказы
 
 
+
+
+# --- согласованные отсутствия уволенного (п. 81) --------------------------------------------------
+
+
+async def test_a_dismissal_names_the_absences_to_cancel(case, api_client, monkeypatch) -> None:
+    """`FR-EMP-004/13`: оба ответа называют одно и то же, а после согласованной отмены - ничего.
+    Отпуск, кончившийся в день увольнения, и заявка на согласовании не названы."""
+    await case.give(y2026=40)
+    ended = await case.leave(10, D(2026, 11, 2))  # по 11.11
+    left = await case.leave(14)
+    await case.submit(7, START + 40 * DAY)
+    own = await case.session.get_one(Employee, case.ctx.employee_id)
+    unpaid = LeaveRequest(
+        employee_id=own.id,
+        leave_type_id=(await kind_by_code(case.session, "unpaid")).id,
+        start_date=START + 60 * DAY,
+        end_date=START + 60 * DAY,
+        quantity=Decimal(1),
+        status="approved",
+        created_by_account_id=case.ctx.hr_account_id,
+    )
+    case.session.add(unpaid)
+    await case.session.commit()
+    headers = bearer_header(await case.actor())
+
+    async def named() -> list[tuple]:
+        response = await api_client.get(f"/api/employees/{own.id}/balances", headers=headers)
+        assert response.status_code == 200, response.text
+        return [tuple(item.values()) for item in response.json()["absences_after_termination"]]
+
+    assert await named() == []  # не уволен
+    response = await api_client.post(
+        f"/api/employees/{own.id}/deactivate",
+        json={"termination_date": "2026-11-11"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    dismissed = [tuple(item.values()) for item in response.json()["absences_after_termination"]]
+    name = case.kind.name
+    # Списание датировано 16.11 - позже увольнения: в остаток на 11.11 оно не вошло.
+    assert dismissed == [
+        (left.id, name, "2026-12-01", "2026-12-14", False),
+        (unpaid.id, "Отпуск без сохранения заработной платы", "2027-01-30", "2027-01-30", False),
+    ]
+    assert await named() == dismissed
+
+    cancellation = await case.cancel(left)
+    assert len(await named()) == 2  # отмена только подана
+    await case.approve(cancellation)
+    assert [item[0] for item in await named()] == [unpaid.id]
+    assert ended.status == "approved"
+
+
+async def test_an_absence_charged_by_the_last_day_is_named_as_charged(case, api_client) -> None:
+    await case.give(y2026=28)
+    request = await case.leave(14)
+    await case.fire(TODAY)
+    await case.session.commit()
+
+    response = await api_client.get(
+        f"/api/employees/{case.ctx.employee_id}/balances",
+        headers=bearer_header(await case.actor()),
+    )
+
+    [absence] = response.json()["absences_after_termination"]
+    assert (absence["request_id"], absence["charged"]) == (request.id, True)

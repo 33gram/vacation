@@ -137,6 +137,49 @@ describe("my leave (T-M2-13, FR-BAL-002)", () => {
     expect(within(accrual!).getByText("+28 кал. дн.")).toBeInTheDocument();
   });
 
+  it("names the charge and the return of a leave with its dates (T-M3-34, FR-BAL-005)", async () => {
+    mockBackend({ role: "employee" }, () => ({
+      status: 200,
+      body: balancesResponse([
+        leaveTypeBalanceResponse({
+          history: [
+            balanceEntryResponse({
+              id: 3,
+              entry_type: "usage",
+              quantity: "-14.00",
+              reason: "Согласовано отсутствие 01.12.2026 - 14.12.2026",
+            }),
+            balanceEntryResponse({
+              id: 4,
+              entry_type: "usage_reversal",
+              quantity: "14.00",
+              reason: "Согласован перенос отсутствия 01.12.2026 - 14.12.2026",
+            }),
+          ],
+        }),
+      ]),
+    }));
+    renderApp("/my-leave");
+
+    const charge = (await screen.findByText("Списание по заявке")).closest("tr")!;
+    expect(charge).toHaveTextContent("-14 кал. дн.");
+    expect(charge).toHaveTextContent("Согласовано отсутствие 01.12.2026 - 14.12.2026");
+    const returned = screen.getByText("Возврат дней").closest("tr")!;
+    expect(returned).toHaveTextContent("+14 кал. дн.");
+    expect(returned).toHaveTextContent("Согласован перенос отсутствия 01.12.2026 - 14.12.2026");
+  });
+
+  it("the forecast says that approved leaves are already subtracted (T-M3-34)", async () => {
+    mockBackend({ role: "employee" }, () => ({
+      status: 200,
+      body: balancesResponse(undefined, { is_forecast: true }),
+    }));
+    renderApp("/my-leave");
+
+    const caption = await screen.findByText(/согласованные отпуска из остатка уже вычтены/);
+    expect(caption).toHaveTextContent("дни заявок на согласовании показаны отдельно");
+  });
+
   describe("history: newest first, accruals folded per working year (T-M2-30, ui.md §6)", () => {
     function history(balance: Parameters<typeof leaveTypeBalanceResponse>[0]) {
       mockBackend({ role: "employee" }, () => ({
@@ -824,7 +867,7 @@ describe("balance on a date (T-M2-31, BR-8)", () => {
       await screen.findByText(FORECAST_CAPTION);
       expect(screen.getByText(/только начисление по действующим правилам/)).toBeInTheDocument();
       expect(screen.getByText(/дни заявок на согласовании показаны отдельно/)).toBeInTheDocument();
-      expect(screen.getByText(/из остатка не вычтены; запланированные отпуска не учтены/)).toBeInTheDocument();
+      expect(screen.getByText(/из остатка не вычтены; запланированные отпуска графика не учтены/)).toBeInTheDocument();
       expect(screen.getByText(/записаны по 26\.10\.2026 включительно/)).toBeInTheDocument();
       expect(screen.getByText("Прогноз остатка на 31.12.2026")).toBeInTheDocument();
     });

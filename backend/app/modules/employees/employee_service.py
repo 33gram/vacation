@@ -32,6 +32,7 @@ from app.modules.balances.service import recalculate_balance, record_termination
 from app.modules.business_rules.business_day import business_today, business_zone
 from app.modules.business_rules.service import PASSWORD_MIN_LENGTH, get_int
 from app.modules.employees.access_rights import (
+    HR_ADMIN,
     changed_access_fields,
     log_access_change,
     log_dismissal,
@@ -48,6 +49,7 @@ from app.modules.employees.unique_violations import (
     personnel_number_conflict_message,
     translate_unique_violation,
 )
+from app.modules.requests.before_hire import refuse_absences_before
 from app.schemas.employee import (
     EmployeeCardFields,
     EmployeeCreate,
@@ -434,6 +436,12 @@ async def update_employee(
         raise ValueError(
             "hire_date: Дата приёма не может быть позже даты увольнения "
             f"({employee.termination_date.strftime('%d.%m.%Y')})."
+        )
+    # `FR-EMP-001/9`, раздел 13 п. 86: под замком сотрудника и тоже до любой записи. Карточку правит
+    # и `system_admin`, вид отсутствия ему не называется (`NFR-SEC-002`).
+    if payload.hire_date > employee.hire_date:
+        await refuse_absences_before(
+            session, employee.id, payload.hire_date, name_types=actor.role == HR_ADMIN
         )
 
     await _require_department_reference(session, payload.department_id)

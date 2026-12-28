@@ -44,6 +44,7 @@ from app.modules.employees.import_parsing import ImportFileError, parse_import_f
 from app.modules.employees.import_service import import_employees
 from app.modules.employees.unique_violations import UniqueValueConflictError
 from app.modules.requests.after_termination import absences_after_termination
+from app.modules.requests.before_hire import AbsencesBeforeHireError
 from app.schemas.employee import (
     EmployeeCreate,
     EmployeeDeactivate,
@@ -182,9 +183,14 @@ async def update_employee(
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except AccessChangeForbiddenError as exc:
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
-    except (BalanceConflictError, LastSystemAdminError, UniqueValueConflictError) as exc:
-        # 409: правка конфликтует с уже записанными событиями журнала (правило кодов
-        # отказа, `CLAUDE.md`) - тот же класс, что дубль уникального поля.
+    except (
+        AbsencesBeforeHireError,
+        BalanceConflictError,
+        LastSystemAdminError,
+        UniqueValueConflictError,
+    ) as exc:
+        # 409: правка конфликтует с уже записанными заявками или событиями журнала (правило
+        # кодов отказа, `CLAUDE.md`) - тот же класс, что дубль уникального поля.
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except (ValueError, BalanceEntryError) as exc:
         # 400: запрос недопустим сам по себе (бизнес-правило, не связанное с записями).

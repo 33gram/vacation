@@ -19,6 +19,7 @@ from app.models.leave_balance_entry import (
     ACTOR_REQUIRED_ENTRY_TYPES,
     LEAVE_BALANCE_ENTRY_TYPES,
     REASON_REQUIRED_ENTRY_TYPES,
+    REQUEST_ENTRY_TYPES,
     LeaveBalanceEntry,
 )
 from app.modules.balances.service import (
@@ -40,6 +41,7 @@ def _event(ctx: Context, entry_type: str, quantity: str, **overrides: object) ->
         entry_type=entry_type,
         quantity=Decimal(quantity),
         entry_date=overrides.pop("entry_date", EVENT_DATE),
+        leave_request_id=ctx.request_id if entry_type in REQUEST_ENTRY_TYPES else None,
         **overrides,
     )
 

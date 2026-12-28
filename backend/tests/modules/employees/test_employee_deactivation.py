@@ -22,6 +22,7 @@ from app.modules.auth.exceptions import AccessDeniedError
 from app.modules.auth.ldap_service import authenticate_via_ldap
 from tests.ldap_guard import LDAP_TEST_HOST, LDAP_TEST_PORT, requires_ldap
 from tests.modules.auth.factories import bearer_header, make_account, make_department, make_employee
+from tests.modules.balances.helpers import make_request
 
 _payload_seq = itertools.count(1)
 
@@ -293,6 +294,8 @@ async def _seed_balance_events(db_session, employee_id: int) -> None:
     leave_type_id = (
         await db_session.execute(text("SELECT id FROM leave_types WHERE code = 'annual_paid'"))
     ).scalar_one()
+    author = await make_account(db_session, login=f"author-{employee_id}", role="hr_admin")
+    request_id = await make_request(db_session, employee_id, leave_type_id, author.id)
     for entry_type, quantity in (("accrual", "10.00"), ("usage", "-3.00")):
         db_session.add(
             LeaveBalanceEntry(
@@ -303,6 +306,7 @@ async def _seed_balance_events(db_session, employee_id: int) -> None:
                 entry_type=entry_type,
                 quantity=Decimal(quantity),
                 entry_date=datetime.date(2026, 4, 1),
+                leave_request_id=request_id if entry_type == "usage" else None,
             )
         )
     await db_session.flush()

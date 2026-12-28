@@ -648,6 +648,7 @@ async def test_fr_bal_003_a_vanishing_year_with_a_usage_event_is_refused(db_sess
             entry_type=USAGE,
             quantity=Decimal("-2"),
             entry_date=D(2026, 6, 1),
+            leave_request_id=ctx.request_id,
         )
     )
     await db_session.flush()

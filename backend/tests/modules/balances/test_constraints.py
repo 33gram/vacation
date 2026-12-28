@@ -13,14 +13,15 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from app.models.leave_balance_entry import LEAVE_BALANCE_ENTRY_TYPES
+from app.models.leave_balance_entry import LEAVE_BALANCE_ENTRY_TYPES, REQUEST_ENTRY_TYPES
 from tests.modules.balances.helpers import EVENT_DATE, YEAR_END, YEAR_START, Context, make_context
 
 _INSERT = text(
     "INSERT INTO leave_balance_entries (employee_id, leave_type_id, working_year_start, "
-    "working_year_end, entry_type, quantity, entry_date, reason, actor_account_id) "
+    "working_year_end, entry_type, quantity, entry_date, reason, actor_account_id, "
+    "leave_request_id) "
     "VALUES (:employee_id, :leave_type_id, :working_year_start, :working_year_end, "
-    ":entry_type, :quantity, :entry_date, :reason, :actor_account_id)"
+    ":entry_type, :quantity, :entry_date, :reason, :actor_account_id, :leave_request_id)"
 )
 
 
@@ -36,6 +37,7 @@ def _row(ctx: Context, **overrides: object) -> dict[str, object]:
         "entry_date": EVENT_DATE,
         "reason": None,
         "actor_account_id": None,
+        "leave_request_id": None,
         **overrides,
     }
 
@@ -118,6 +120,7 @@ def _full_row(ctx: Context, entry_type: str, quantity: object) -> dict[str, obje
         quantity=quantity,
         reason="Причина" if entry_type in _REASON_TYPES else None,
         actor_account_id=ctx.actor_id if entry_type in _ACTOR_TYPES else None,
+        leave_request_id=ctx.request_id if entry_type in REQUEST_ENTRY_TYPES else None,
     )
 
 
@@ -200,6 +203,36 @@ async def test_actor_may_be_absent_for_system_events(db_session, entry_type: str
     await db_session.execute(
         _INSERT, {**_full_row(ctx, entry_type, quantity), "actor_account_id": None}
     )
+
+
+# --- заявка (T-M3-34) -------------------------------------------------------
+
+
+@pytest.mark.parametrize("entry_type", LEAVE_BALANCE_ENTRY_TYPES)
+async def test_the_request_is_named_by_usage_and_its_reversal_only(db_session, entry_type) -> None:
+    ctx = await make_context(db_session)
+    quantity = {"usage": -1, "termination_closeout": 0}.get(entry_type, 1)
+    row = _full_row(ctx, entry_type, quantity)
+    row["leave_request_id"] = None if entry_type in REQUEST_ENTRY_TYPES else ctx.request_id
+
+    message = await _rejected_by(db_session, row)
+
+    assert "ck_leave_balance_entries_leave_request" in message
+
+
+@pytest.mark.parametrize(("entry_type", "quantity"), [("usage", -1), ("usage_reversal", 1)])
+async def test_one_request_is_charged_and_returned_once_a_year(
+    db_session, entry_type, quantity
+) -> None:
+    ctx = await make_context(db_session)
+    row = _full_row(ctx, entry_type, quantity)
+    await db_session.execute(_INSERT, row)
+    next_year = {"working_year_start": YEAR_END, "working_year_end": YEAR_END.replace(year=2028)}
+    await db_session.execute(_INSERT, {**row, **next_year})
+
+    message = await _rejected_by(db_session, {**row, "quantity": quantity * 2})
+
+    assert "uq_leave_balance_entries_request_type_year" in message
 
 
 # --- ссылки -----------------------------------------------------------------

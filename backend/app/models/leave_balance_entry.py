@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime
 from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Index, Numeric, func
+from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Index, Numeric, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -12,8 +12,8 @@ from app.db.base import Base
 # писателя нет). Перечисление — VARCHAR + CheckConstraint, как в
 # `LeaveType`.
 ACCRUAL = "accrual"  # T-M2-05: начисление за рабочий год (FR-BAL-001)
-USAGE = "usage"  # T-M3-34: списание дней при заявке
-USAGE_REVERSAL = "usage_reversal"  # T-M3-34: возврат дней при отмене/отзыве (компенсирующее)
+USAGE = "usage"  # T-M3-34: списание дней согласованной заявки (FR-BAL-005)
+USAGE_REVERSAL = "usage_reversal"  # T-M3-34: возврат при отмене и переносе (FR-BAL-005)
 MANUAL_ADJUSTMENT = "manual_adjustment"  # T-M2-08 (FR-BAL-004)
 RECALCULATION = "recalculation"  # T-M2-07: пересчёт при правке кадровых данных (FR-BAL-003)
 INITIAL_IMPORT = "initial_import"  # T-M1-36: начальный остаток при импорте (FR-EMP-003)
@@ -39,15 +39,15 @@ ZERO_ENTRY_TYPES = (TERMINATION_CLOSEOUT,)
 # FR-BAL-003/004: причина именно у этих событий.
 REASON_REQUIRED_ENTRY_TYPES = (MANUAL_ADJUSTMENT, RECALCULATION)
 # Автор ОБЯЗАТЕЛЕН у этих четырёх типов; у остальных трёх (`accrual`, `usage`,
-# `usage_reversal`) не требуется, но и не запрещён: события использования
-# пишет M3 (`T-M3-34`), и там автору (кто подал/отменил заявку) может найтись
-# место - запрет на NULL связал бы руки этой задаче.
+# `usage_reversal`) база его не требует. У списания и возврата сервис пишет согласовавшего.
 ACTOR_REQUIRED_ENTRY_TYPES = (
     MANUAL_ADJUSTMENT,
     RECALCULATION,
     INITIAL_IMPORT,
     TERMINATION_CLOSEOUT,
 )
+# Ссылка на заявку есть у этих типов и только у них.
+REQUEST_ENTRY_TYPES = (USAGE, USAGE_REVERSAL)
 
 
 def _type_list(values: tuple[str, ...]) -> str:
@@ -63,8 +63,8 @@ class LeaveBalanceEntry(Base):
     удаляются (сервис этих путей не содержит — проверяет тест; запрет на
     уровне прав БД — `NFR-AUDIT-001`, M6).
 
-    Ссылки на заявку нет: `leave_requests` появится в M3, связь события
-    `usage` с заявкой добавит миграция задачи `T-M3-34`.
+    `leave_request_id` - заявка, по которой дни списаны или возвращены
+    (`T-M3-34`); уникальность не даёт списать или вернуть её дни дважды.
     """
 
     __tablename__ = "leave_balance_entries"
@@ -111,6 +111,18 @@ class LeaveBalanceEntry(Base):
             "OR actor_account_id IS NOT NULL",
             name="ck_leave_balance_entries_actor_required",
         ),
+        CheckConstraint(
+            f"(leave_request_id IS NOT NULL) = (entry_type IN ({_type_list(REQUEST_ENTRY_TYPES)}))",
+            name="ck_leave_balance_entries_leave_request",
+        ),
+        Index(
+            "uq_leave_balance_entries_request_type_year",
+            "leave_request_id",
+            "entry_type",
+            "working_year_start",
+            unique=True,
+            postgresql_where=text("leave_request_id IS NOT NULL"),
+        ),
         # Чтение остатка — `NFR-PERF-001`.
         Index(
             "ix_leave_balance_entries_balance",
@@ -136,6 +148,9 @@ class LeaveBalanceEntry(Base):
     entry_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
     reason: Mapped[str | None] = mapped_column(nullable=True)
     actor_account_id: Mapped[int | None] = mapped_column(ForeignKey("accounts.id"), nullable=True)
+    leave_request_id: Mapped[int | None] = mapped_column(
+        ForeignKey("leave_requests.id"), nullable=True
+    )
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

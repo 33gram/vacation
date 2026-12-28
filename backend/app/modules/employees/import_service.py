@@ -92,6 +92,7 @@ from app.models.department import Department
 from app.models.employee import WORK_SCHEDULE_TYPES, Employee
 from app.models.leave_type import LeaveType
 from app.modules.auth.rbac import MAX_MANAGEMENT_CHAIN_DEPTH
+from app.modules.auth.repository import emails_equal_to_service_logins
 from app.modules.balances.service import BalanceEntryError, import_initial_balance
 from app.modules.business_rules.business_day import business_today
 from app.modules.employees.employee_service import lock_management_chain
@@ -101,7 +102,7 @@ from app.modules.employees.import_parsing import (
     ImportFileError,
     ParsedRow,
 )
-from app.modules.employees.unique_violations import unique_violation_field
+from app.modules.employees.unique_violations import email_unavailable_reason, unique_violation_field
 
 # Гонка на personnel_number/email (см. докстринг модуля) сходится за
 # одну повторную попытку почти всегда — второй снимок БД уже видит
@@ -250,6 +251,7 @@ def _validate_rows(
     departments_by_name: dict[str, list[int]],
     today: datetime.date,
     tracked_leave_types: dict[str, int],
+    unavailable_emails: set[str],
 ) -> tuple[dict[str, _Candidate], list[RowError]]:
     errors: list[RowError] = []
     candidates: dict[str, _Candidate] = {}
@@ -373,6 +375,10 @@ def _validate_rows(
             if email_lower in existing["emails_lower"]:
                 row_errors.append(
                     RowError(row.row_number, "email", f"«{email}» уже существует")
+                )
+            elif email in unavailable_emails:
+                row_errors.append(
+                    RowError(row.row_number, "email", email_unavailable_reason(email))
                 )
             elif email_lower in seen_emails_lower:
                 row_errors.append(
@@ -663,6 +669,10 @@ async def import_employees(
         departments_by_name = await _load_departments_by_name(session)
         today = await business_today(session)
         tracked_leave_types = await _load_tracked_leave_type_ids(session)
+        emails = {row.values.get("email") or "" for row in rows}
+        unavailable_emails = await emails_equal_to_service_logins(
+            session, {email for email in emails if forbidden_character(email) is None}
+        )
 
         candidates, errors = _validate_rows(
             rows,
@@ -670,6 +680,7 @@ async def import_employees(
             departments_by_name=departments_by_name,
             today=today,
             tracked_leave_types=tracked_leave_types,
+            unavailable_emails=unavailable_emails,
         )
         manager_target = _resolve_manager_targets(candidates, existing, errors)
         cycle_members = _find_file_cycles(candidates, manager_target)

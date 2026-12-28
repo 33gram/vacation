@@ -50,9 +50,9 @@ from app.schemas.department import DepartmentUpdate
 from app.schemas.employee import EmployeeDeactivate, EmployeeUpdate
 from tests.business_day import seeded_business_today
 
-# `update_employee` требует автора только для пересчёта остатка при смене даты
-# приёма (T-M2-07); эти тесты дату не меняют, автор не используется.
-_UNUSED_ACTOR = 0
+# Автор правки: у него читаются роль (`T-M1-68`) и `id` (пересчёт остатка, `T-M2-07`), в базе такой
+# записи нет. Доступ и дату приёма эти тесты не меняют, поэтому хватает роли, вправе править.
+_HR_ACTOR = Account(id=0, login="hr-actor", auth_type="local", role="hr_admin")
 
 
 @asynccontextmanager
@@ -83,13 +83,13 @@ async def _run_racing_pair(coro_a: Awaitable, coro_b: Awaitable) -> list:
     return await asyncio.gather(_released(coro_a), _released(coro_b), return_exceptions=True)
 
 
-async def _make_actor(session: AsyncSession, marker: str) -> int:
-    """Настоящий автор для деактивации: она пишет отметку фиксации с `actor_account_id`
-    (`T-M1-37`), и `_UNUSED_ACTOR` не прошёл бы внешний ключ."""
+async def _make_actor(session: AsyncSession, marker: str) -> Account:
+    """Настоящий автор для деактивации: она пишет отметку фиксации от имени `actor`
+    (`T-M1-37`), и `_HR_ACTOR` не прошёл бы внешний ключ."""
     actor = Account(login=f"race-actor-{marker}", auth_type="local", role="hr_admin")
     session.add(actor)
     await session.flush()
-    return actor.id
+    return actor
 
 
 async def _delete_journal(session: AsyncSession, employee_ids: list[int]) -> None:
@@ -221,10 +221,10 @@ async def test_concurrent_employee_manager_swap_rejects_one_and_avoids_cycle() -
 
             results = await _run_racing_pair(
                 employee_service.update_employee(
-                    session_1, employee_a_id, payload_1, actor_account_id=_UNUSED_ACTOR
+                    session_1, employee_a_id, payload_1, actor=_HR_ACTOR
                 ),
                 employee_service.update_employee(
-                    session_2, employee_b_id, payload_2, actor_account_id=_UNUSED_ACTOR
+                    session_2, employee_b_id, payload_2, actor=_HR_ACTOR
                 ),
             )
 
@@ -306,7 +306,7 @@ async def test_concurrent_deactivate_and_assign_subordinate_never_leaves_bad_sta
                 Account(employee_id=employee_b.id, auth_type="ldap", role="employee"),
             ]
         )
-        actor_id = await _make_actor(setup, marker)
+        actor = await _make_actor(setup, marker)
         await setup.commit()
         employee_a_id, employee_b_id = employee_a.id, employee_b.id
         department_id = department.id
@@ -331,10 +331,10 @@ async def test_concurrent_deactivate_and_assign_subordinate_never_leaves_bad_sta
 
             results = await _run_racing_pair(
                 employee_service.deactivate_employee(
-                    session_1, employee_a_id, deactivate_payload, actor_account_id=actor_id
+                    session_1, employee_a_id, deactivate_payload, actor=actor
                 ),
                 employee_service.update_employee(
-                    session_2, employee_b_id, assign_payload, actor_account_id=_UNUSED_ACTOR
+                    session_2, employee_b_id, assign_payload, actor=_HR_ACTOR
                 ),
             )
 
@@ -368,7 +368,7 @@ async def test_concurrent_deactivate_and_assign_subordinate_never_leaves_bad_sta
                 )
             )
             await cleanup.execute(delete(Department).where(Department.name == department_name))
-            await cleanup.execute(delete(Account).where(Account.id == actor_id))
+            await cleanup.execute(delete(Account).where(Account.id == actor.id))
             await cleanup.commit()
 
 
@@ -443,7 +443,7 @@ async def test_concurrent_deactivate_and_assign_department_head_never_leaves_bad
         setup.add(employee_a)
         await setup.flush()
         setup.add(Account(employee_id=employee_a.id, auth_type="ldap", role="employee"))
-        actor_id = await _make_actor(setup, marker)
+        actor = await _make_actor(setup, marker)
         await setup.commit()
         employee_a_id = employee_a.id
         department_id = department.id
@@ -460,7 +460,7 @@ async def test_concurrent_deactivate_and_assign_department_head_never_leaves_bad
 
             results = await _run_racing_pair(
                 employee_service.deactivate_employee(
-                    session_1, employee_a_id, deactivate_payload, actor_account_id=actor_id
+                    session_1, employee_a_id, deactivate_payload, actor=actor
                 ),
                 department_service.update_department(
                     session_2, department_id, assign_head_payload
@@ -500,7 +500,7 @@ async def test_concurrent_deactivate_and_assign_department_head_never_leaves_bad
                 delete(Employee).where(Employee.personnel_number == personnel_number_a)
             )
             await cleanup.execute(delete(Department).where(Department.name == department_name))
-            await cleanup.execute(delete(Account).where(Account.id == actor_id))
+            await cleanup.execute(delete(Account).where(Account.id == actor.id))
             await cleanup.commit()
 
 
@@ -541,7 +541,7 @@ async def test_concurrent_double_deactivation_writes_exactly_one_closeout_mark(
         setup.add(employee)
         await setup.flush()
         setup.add(Account(employee_id=employee.id, auth_type="ldap", role="employee"))
-        actor_id = await _make_actor(setup, marker)
+        actor = await _make_actor(setup, marker)
         await setup.commit()
         employee_id = employee.id
 
@@ -552,10 +552,10 @@ async def test_concurrent_double_deactivation_writes_exactly_one_closeout_mark(
             payload = EmployeeDeactivate(termination_date=datetime.date(2024, 6, 1))
             results = await _run_racing_pair(
                 employee_service.deactivate_employee(
-                    session_1, employee_id, payload, actor_account_id=actor_id
+                    session_1, employee_id, payload, actor=actor
                 ),
                 employee_service.deactivate_employee(
-                    session_2, employee_id, payload, actor_account_id=actor_id
+                    session_2, employee_id, payload, actor=actor
                 ),
             )
 
@@ -577,7 +577,7 @@ async def test_concurrent_double_deactivation_writes_exactly_one_closeout_mark(
             await cleanup.execute(delete(Account).where(Account.employee_id == employee_id))
             await cleanup.execute(delete(Employee).where(Employee.id == employee_id))
             await cleanup.execute(delete(Department).where(Department.name == department_name))
-            await cleanup.execute(delete(Account).where(Account.id == actor_id))
+            await cleanup.execute(delete(Account).where(Account.id == actor.id))
             await cleanup.commit()
 
 
@@ -645,7 +645,7 @@ async def test_concurrent_hire_date_edits_recalculate_from_the_committed_previou
             )
         )
         await setup.commit()
-        employee_id, account_id, department_id = employee.id, account.id, department.id
+        employee_id, department_id = employee.id, department.id
     try:
         async with AsyncExitStack() as stack:
             session_1 = await stack.enter_async_context(_fresh_session(engine))
@@ -655,13 +655,13 @@ async def test_concurrent_hire_date_edits_recalculate_from_the_committed_previou
                     session_1,
                     employee_id,
                     payload(date_a, department_id),
-                    actor_account_id=account_id,
+                    actor=account,
                 ),
                 employee_service.update_employee(
                     session_2,
                     employee_id,
                     payload(date_b, department_id),
-                    actor_account_id=account_id,
+                    actor=account,
                 ),
             )
         assert all(not isinstance(r, Exception) for r in results), results

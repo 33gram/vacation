@@ -44,6 +44,24 @@ async def test_valid_credentials_via_service_login_succeed(db_session) -> None:
     assert result.must_change_password is True
 
 
+@pytest.mark.parametrize("email", ["admin", "ADMIN"])
+async def test_fr_auth_002_19_the_service_login_wins_over_the_same_email(db_session, email) -> None:
+    """`FR-AUTH-002/19`: карточка с таким же e-mail служебный вход не перекрывает."""
+    await make_account(
+        db_session, login="admin", role="system_admin", password_hash=hash_password(PASSWORD)
+    )
+    employee = await make_employee(db_session, email=email)
+    await make_account(
+        db_session, employee_id=employee.id, password_hash=hash_password("Other-pass-81!x")
+    )
+
+    result = await authenticate_local(db_session, "admin", PASSWORD)
+
+    assert result.role == "system_admin"
+    with pytest.raises(AuthenticationError):
+        await authenticate_local(db_session, "admin", "Other-pass-81!x")
+
+
 async def test_unknown_login_raises_authentication_error(db_session) -> None:
     with pytest.raises(AuthenticationError):
         await authenticate_local(db_session, "no-such-user@company.local", PASSWORD)

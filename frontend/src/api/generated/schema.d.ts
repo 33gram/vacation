@@ -849,6 +849,10 @@ export interface components {
              * @enum {string}
              */
             auth_type: "ldap" | "local";
+            /** Can Change Access */
+            can_change_access: boolean;
+            /** Can Deactivate */
+            can_deactivate: boolean;
             /** Events After Termination */
             events_after_termination: number;
         };
@@ -886,6 +890,10 @@ export interface components {
              * @enum {string}
              */
             auth_type: "ldap" | "local";
+            /** Can Change Access */
+            can_change_access: boolean;
+            /** Can Deactivate */
+            can_deactivate: boolean;
         };
         /**
          * EmployeeUpdate
@@ -2474,6 +2482,15 @@ export interface operations {
             };
             /** @description Not Found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorDetail"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

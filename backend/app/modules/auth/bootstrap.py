@@ -13,7 +13,7 @@ from app.core.security import exceeds_bcrypt_input_limit, hash_password
 from app.core.text_safety import forbidden_character
 from app.models.account import Account
 from app.modules.auth.password_policy import MAX_PASSWORD_BYTES
-from app.modules.auth.repository import count_active_system_admins
+from app.modules.auth.repository import count_active_system_admins, get_employee_by_email
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,7 @@ def _reject_unsafe_bootstrap_login(login: str) -> None:
 async def ensure_bootstrap_admin(session: AsyncSession) -> None:
     """Создаёт локальную учётную запись `system_admin` из
     `BOOTSTRAP_ADMIN_LOGIN`/`BOOTSTRAP_ADMIN_PASSWORD`, если в `accounts`
-    нет ни одной активной записи с этой ролью. Идемпотентно — безопасно
+    нет ни одной действующей записи с этой ролью. Идемпотентно — безопасно
     вызывать при каждом старте приложения (в т.ч. с нескольких реплик,
     NFR-SCALE-001: конкурентная вставка отклоняется уникальностью `login`).
 
@@ -83,11 +83,24 @@ async def ensure_bootstrap_admin(session: AsyncSession) -> None:
         session.add(account)
         await session.commit()
     except IntegrityError:
-        # Гонка с другой репликой при старте — запись уже создана, это не ошибка.
+        # Гонка с другой репликой при старте — запись уже создана, это не ошибка. Но логин мог
+        # занять и тот, кто администратором не действует: тогда войти некому (`T-M1-70`).
         await session.rollback()
+        if await count_active_system_admins(session) == 0:
+            logger.error(
+                "Bootstrap system_admin account NOT created: BOOTSTRAP_ADMIN_LOGIN belongs to an "
+                "account that is switched off or has another role, and there is no acting system "
+                "administrator. Set another BOOTSTRAP_ADMIN_LOGIN and restart."
+            )
         return
 
     logger.info(
         "Created bootstrap system_admin account",
         extra={"login": settings.bootstrap_admin_login},
     )
+    if await get_employee_by_email(session, settings.bootstrap_admin_login) is not None:
+        logger.error(
+            "BOOTSTRAP_ADMIN_LOGIN equals the email of an employee card (letter case aside): "
+            "typed exactly, it signs in to the service account, not to the card. Change the email "
+            "of the card."
+        )

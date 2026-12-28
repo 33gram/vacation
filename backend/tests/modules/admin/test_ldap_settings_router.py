@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import select
 
 from app.core.config import get_settings
@@ -14,6 +15,10 @@ from app.schemas.ldap_settings import LdapSettingsIn
 from tests.ldap_guard import LDAP_TEST_HOST, LDAP_TEST_PORT, requires_ldap
 from tests.ldap_hang_fixtures import black_hole_server
 from tests.modules.auth.factories import bearer_header, make_account, make_employee
+
+# `user_match_attribute` решает, чью карточку откроет вход через каталог: HR-администратор, сменив
+# его, получил бы чужую роль (`T-M1-68`).
+NOT_SYSTEM_ADMIN = ("employee", "hr_admin", "accountant")
 
 
 def _assert_write_only(schema_name: str) -> None:
@@ -64,26 +69,32 @@ async def _make_admin(db_session, *, must_change_password: bool = False):
     )
 
 
-async def _make_employee_account(db_session):
+async def _make_employee_account(db_session, role: str = "employee"):
     employee = await make_employee(db_session, email=f"emp{id(object())}@company.local")
     return await make_account(
-        db_session, employee_id=employee.id, auth_type="local", role="employee"
+        db_session, employee_id=employee.id, auth_type="local", role=role
     )
 
 
 # --- RBAC ---------------------------------------------------------------
 
 
-async def test_get_ldap_settings_requires_system_admin_role(db_session, api_client) -> None:
-    account = await _make_employee_account(db_session)
+@pytest.mark.parametrize("role", NOT_SYSTEM_ADMIN)
+async def test_get_ldap_settings_requires_system_admin_role(
+    db_session, api_client, role
+) -> None:
+    account = await _make_employee_account(db_session, role)
 
     response = await api_client.get("/api/admin/ldap-settings", headers=bearer_header(account))
 
     assert response.status_code == 403
 
 
-async def test_put_ldap_settings_requires_system_admin_role(db_session, api_client) -> None:
-    account = await _make_employee_account(db_session)
+@pytest.mark.parametrize("role", NOT_SYSTEM_ADMIN)
+async def test_put_ldap_settings_requires_system_admin_role(
+    db_session, api_client, role
+) -> None:
+    account = await _make_employee_account(db_session, role)
 
     response = await api_client.put(
         "/api/admin/ldap-settings",
@@ -100,8 +111,11 @@ async def test_put_ldap_settings_requires_system_admin_role(db_session, api_clie
     assert response.status_code == 403
 
 
-async def test_test_ldap_settings_requires_system_admin_role(db_session, api_client) -> None:
-    account = await _make_employee_account(db_session)
+@pytest.mark.parametrize("role", NOT_SYSTEM_ADMIN)
+async def test_test_ldap_settings_requires_system_admin_role(
+    db_session, api_client, role
+) -> None:
+    account = await _make_employee_account(db_session, role)
 
     response = await api_client.post(
         "/api/admin/ldap-settings/test",

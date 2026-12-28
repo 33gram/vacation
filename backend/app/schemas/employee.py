@@ -38,6 +38,11 @@ class EmployeeOut(BaseModel):
     # входа — угадав неверно, правка любого постороннего поля молча
     # переводила бы сотрудника на другой способ входа.
     auth_type: EmployeeAuthType
+    # Право ТОГО, КТО СПРАШИВАЕТ (`T-M1-68`, `employees/access_rights.py`): менять способ входа,
+    # пароль и e-mail этой карточки; уволить этого сотрудника. Только право по роли: что сотрудник
+    # уже уволен или что администратор последний, признаки не говорят.
+    can_change_access: bool
+    can_deactivate: bool
 
 
 class EmployeeDeactivateOut(EmployeeOut):

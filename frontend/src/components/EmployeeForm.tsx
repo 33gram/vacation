@@ -8,6 +8,8 @@ import type { DepartmentOut } from "../entities/department";
 import type { EmployeeFormSubmitError } from "./employeeFormError";
 import { PasswordPolicyChecklist } from "./PasswordPolicyChecklist";
 
+const ACCESS_READ_ONLY_HINT = "Меняет системный администратор";
+
 type AuthType = "ldap" | "local";
 type WorkScheduleType = "standard" | "shift";
 
@@ -78,6 +80,12 @@ export function EmployeeForm({
   // смена способа входа, а сброс пароля, вне области этой формы.
   const showsPasswordField =
     currentAuthType === "local" && (mode === "create" || initialValues?.auth_type !== "local");
+
+  // Право менять доступ решает сервер (`FR-EMP-001/8`), здесь только его признак. Значения
+  // недоступных полей форма всё равно отправляет: `PUT` заменяет карточку целиком. Правило
+  // e-mail снято: ошибку в поле, которое нельзя исправить, показывать незачем.
+  const accessReadOnly = mode === "edit" && initialValues?.can_change_access === false;
+  const accessHint = accessReadOnly ? ACCESS_READ_ONLY_HINT : undefined;
 
   const handleFinish = async (values: FormInternalValues) => {
     setGeneralError(null);
@@ -171,8 +179,13 @@ export function EmployeeForm({
             .map((employee) => ({ value: employee.id, label: employee.full_name }))}
         />
       </Form.Item>
-      <Form.Item label="E-mail" name="email" rules={[{ required: true, type: "email" }]}>
-        <Input />
+      <Form.Item
+        label="E-mail"
+        name="email"
+        rules={accessReadOnly ? [] : [{ required: true, type: "email" }]}
+        extra={accessHint}
+      >
+        <Input disabled={accessReadOnly} />
       </Form.Item>
       <Form.Item label="График работы" name="work_schedule_type" rules={[{ required: true }]}>
         <Radio.Group
@@ -185,8 +198,14 @@ export function EmployeeForm({
       <Form.Item label="Категория для расчёта" name="leave_category">
         <Input />
       </Form.Item>
-      <Form.Item label="Способ входа" name="auth_type" rules={[{ required: true }]}>
+      <Form.Item
+        label="Способ входа"
+        name="auth_type"
+        rules={[{ required: true }]}
+        extra={accessHint}
+      >
         <Radio.Group
+          disabled={accessReadOnly}
           options={[
             { value: "ldap", label: AUTH_TYPE_LABELS.ldap },
             { value: "local", label: AUTH_TYPE_LABELS.local },

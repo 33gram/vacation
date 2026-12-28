@@ -266,7 +266,9 @@ async def test_concurrent_updates_with_colliding_personnel_number_never_500(
         session.add_all(employees)
         await session.flush()
         session.add_all(
-            [Account(employee_id=e.id, auth_type="ldap", role="employee") for e in employees]
+            # Вход локальный: правка со входом через LDAP берёт `lock_management_chain`
+            # (`FR-AUTH-002/18`), правки шли бы по одной и до барьера вместе не дошли.
+            [Account(employee_id=e.id, auth_type="local", role="employee") for e in employees]
         )
         await session.commit()
         employee_ids = [e.id for e in employees]
@@ -287,7 +289,7 @@ async def test_concurrent_updates_with_colliding_personnel_number_never_500(
                         "hire_date": "2024-01-01",
                         "email": f"dup-race-put-{marker}-{i}@company.local",
                         "work_schedule_type": "standard",
-                        "auth_type": "ldap",
+                        "auth_type": "local",
                     },
                     headers=headers,
                 )

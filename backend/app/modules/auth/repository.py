@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from sqlalchemy import func, select
+from collections.abc import Collection
+
+from sqlalchemy import ARRAY, ColumnElement, Text, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account
@@ -25,18 +27,43 @@ async def get_account_by_login(session: AsyncSession, login: str) -> Account | N
     return result.scalar_one_or_none()
 
 
+async def emails_equal_to_service_logins(
+    session: AsyncSession, emails: Collection[str]
+) -> set[str]:
+    """Какие из `emails` без учёта регистра совпадают с чьим-либо `accounts.login` (`T-M1-70`).
+    Регистр приводит база с обеих сторон: у неё и у Python правила разные («İ»). `NUL` и суррогаты
+    вызывающий отсеивает сам: драйвер их не примет."""
+    if not emails:
+        return set()
+    email = func.unnest(cast(list(emails), ARRAY(Text))).column_valued("email")
+    taken = select(Account.id).where(func.lower(Account.login) == func.lower(email)).exists()
+    return set(await session.scalars(select(email).where(taken)))
+
+
 async def get_active_ldap_settings(session: AsyncSession) -> LdapSettings | None:
     result = await session.execute(select(LdapSettings).where(LdapSettings.is_active.is_(True)))
     return result.scalars().first()
 
 
-async def count_active_system_admins(session: AsyncSession) -> int:
-    result = await session.execute(
-        select(func.count())
-        .select_from(Account)
-        .where(Account.role == "system_admin", Account.is_active.is_(True))
+def account_acts(account: type[Account], card: type[Employee]) -> ColumnElement[bool]:
+    """«Действующий» - одно определение на согласование (`approvals/step_right.py`) и на системных
+    администраторов (`acting_system_admins` ниже): запись включена, карточка, если она есть, не
+    уволена. Наличие записи обеспечивает соединение с ней."""
+    return and_(account.is_active, or_(card.id.is_(None), card.employment_status == "active"))
+
+
+async def acting_system_admins(session: AsyncSession) -> dict[int, str]:
+    """`id` действующих системных администраторов и их способ входа, со служебными записями."""
+    rows = await session.execute(
+        select(Account.id, Account.auth_type)
+        .outerjoin(Employee, Employee.id == Account.employee_id)
+        .where(Account.role == "system_admin", account_acts(Account, Employee))
     )
-    return result.scalar_one()
+    return {row.id: row.auth_type for row in rows}
+
+
+async def count_active_system_admins(session: AsyncSession) -> int:
+    return len(await acting_system_admins(session))
 
 
 SYSTEM_AUTHOR_LABEL = "Система"

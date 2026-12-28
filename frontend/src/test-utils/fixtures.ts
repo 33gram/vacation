@@ -55,6 +55,8 @@ export function employeeResponse(overrides: Partial<EmployeeOut> = {}): Employee
     termination_date: null,
     leave_category: null,
     auth_type: "ldap",
+    can_change_access: true,
+    can_deactivate: true,
     ...overrides,
   };
 }

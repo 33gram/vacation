@@ -25,6 +25,7 @@ from app.models.approval_step import STEP_PENDING, ApprovalStep
 from app.models.employee import Employee
 from app.models.leave_request import PENDING, LeaveRequest
 from app.modules.auth.rbac import list_subordinate_employee_ids
+from app.modules.auth.repository import account_acts
 
 SYSTEM_ADMIN_ROLE = "system_admin"
 
@@ -47,21 +48,15 @@ def current_step_id() -> ScalarSelect[int]:
     )
 
 
-def _acts(account: type[Account], card: type[Employee]) -> ColumnElement[bool]:
-    """«Действующий» - одно определение на адресата, вышестоящих и HR (п. 67, 68, 71): запись
-    включена, карточка, если она есть, не уволена. Наличие записи обеспечивает соединение с ней."""
-    return and_(account.is_active, or_(card.id.is_(None), card.employment_status == "active"))
-
-
 def _under_someone_active() -> ColumnElement[bool]:
-    """Выше сотрудника заявки есть хотя бы один действующий (`_acts`). Обход сверху вниз от
+    """Выше сотрудника заявки есть хотя бы один действующий (`account_acts`). Обход сверху вниз от
     подчинённых действующих; `UNION` убирает повторы, поэтому цикл в данных его не зацикливает."""
     boss, report = aliased(Employee), aliased(Employee)
     covered = (
         select(report.id)
         .join(boss, boss.id == report.manager_id)
         .join(Account, Account.employee_id == boss.id)
-        .where(_acts(Account, boss))
+        .where(account_acts(Account, boss))
         .cte("under_someone_active", recursive=True)
     )
     below = aliased(Employee)
@@ -86,7 +81,7 @@ def _closes_for_hr(actor: Account) -> ColumnElement[bool]:
         .where(
             other.role == ROLE_HR_ADMIN,
             other.employee_id.is_distinct_from(LeaveRequest.employee_id),
-            _acts(other, card),
+            account_acts(other, card),
         )
         .exists()
     )
@@ -100,7 +95,7 @@ async def closable_by(session: AsyncSession, actor: Account) -> ColumnElement[bo
     addressee_acts = exists().where(
         card.id == ApprovalStep.approver_employee_id,
         account.employee_id == card.id,
-        _acts(account, card),
+        account_acts(account, card),
     )
     for_hr = _closes_for_hr(actor)
     as_manager = and_(not_(addressee_acts), not_(_under_someone_active()), for_hr)

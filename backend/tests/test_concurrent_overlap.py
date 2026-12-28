@@ -122,7 +122,7 @@ class World:
             session,
             self.employee_id,
             EmployeeDeactivate(termination_date=seeded_business_today()),
-            actor_account_id=self.hr_id,
+            actor=await session.get_one(Account, self.hr_id),
         )
 
     async def move_the_hire_date(self, session: AsyncSession) -> None:

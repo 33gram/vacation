@@ -73,6 +73,11 @@ def email_conflict_message(email: str) -> str:
     return f"email: адрес «{email}» уже используется"
 
 
+def email_unavailable_reason(email: str) -> str:
+    """E-mail совпал со служебным логином (`FR-AUTH-002/19`): что это логин, текст не говорит."""
+    return f"адрес «{email}» недоступен, укажите другой"
+
+
 def translate_unique_violation(
     exc: IntegrityError, *, personnel_number: str | None, email: str | None
 ) -> Exception:

@@ -189,7 +189,7 @@ export function EmployeeCardPage() {
         </div>
         {!isEditing && (
           <Space>
-            {employee.employment_status === "active" && (
+            {employee.employment_status === "active" && employee.can_deactivate && (
               <Button danger onClick={openDeactivateModal}>
                 Деактивировать
               </Button>

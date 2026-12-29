@@ -186,6 +186,7 @@ async def to_employee_out(
         **_employee_out(employee, account, viewer).model_dump(),
         initial_balance=initial
         and InitialBalanceOut(on_date=initial.on_date, quantity=initial.quantity),
+        hire_date_lock=rights.lock,
     )
 
 

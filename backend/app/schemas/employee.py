@@ -53,9 +53,11 @@ class EmployeeOut(BaseModel):
 class EmployeeCardOut(EmployeeOut):
     """Одна карточка. `initial_balance` - действующий начальный остаток по основному виду: его
     вводят заново при смене даты приёма (`FR-BAL-003/3`). `None` - его нет или спрашивающий не
-    вправе его вводить (`FR-BAL-003/5`)."""
+    вправе его вводить (`FR-BAL-003/5`). `hire_date_lock` - почему ТОТ, КТО СПРАШИВАЕТ, не вправе
+    менять дату приёма (`FR-EMP-001/12`); `None` - вправе."""
 
     initial_balance: InitialBalanceOut | None
+    hire_date_lock: HireDateLock | None
 
 
 class EmployeeUpdateOut(EmployeeCardOut):

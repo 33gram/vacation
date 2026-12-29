@@ -825,7 +825,8 @@ export interface components {
          * EmployeeCardOut
          * @description Одна карточка. `initial_balance` - действующий начальный остаток по основному виду: его
          *     вводят заново при смене даты приёма (`FR-BAL-003/3`). `None` - его нет или спрашивающий не
-         *     вправе его вводить (`FR-BAL-003/5`).
+         *     вправе его вводить (`FR-BAL-003/5`). `hire_date_lock` - почему ТОТ, КТО СПРАШИВАЕТ, не вправе
+         *     менять дату приёма (`FR-EMP-001/12`); `None` - вправе.
          */
         EmployeeCardOut: {
             /** Id */
@@ -865,6 +866,8 @@ export interface components {
             /** Can Deactivate */
             can_deactivate: boolean;
             initial_balance: components["schemas"]["InitialBalanceOut"] | null;
+            /** Hire Date Lock */
+            hire_date_lock: ("own_card" | "initial_balance" | "role") | null;
         };
         /** EmployeeCreate */
         EmployeeCreate: {
@@ -959,6 +962,8 @@ export interface components {
             /** Can Deactivate */
             can_deactivate: boolean;
             initial_balance: components["schemas"]["InitialBalanceOut"] | null;
+            /** Hire Date Lock */
+            hire_date_lock: ("own_card" | "initial_balance" | "role") | null;
             /** Events After Termination */
             events_after_termination: number;
             /** Absences After Termination */
@@ -1093,6 +1098,8 @@ export interface components {
             /** Can Deactivate */
             can_deactivate: boolean;
             initial_balance: components["schemas"]["InitialBalanceOut"] | null;
+            /** Hire Date Lock */
+            hire_date_lock: ("own_card" | "initial_balance" | "role") | null;
             balance_change: components["schemas"]["BalanceChangeOut"] | null;
         };
         /** ErrorDetail */

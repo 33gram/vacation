@@ -108,3 +108,41 @@ async def test_an_editor_without_a_card_has_no_own_one(office: Office) -> None: 
 
     for subject in SUBJECTS:
         assert (await office.put("admin2", subject)).status_code == 200
+
+
+@pytest.mark.parametrize("imported", [False, True])
+@pytest.mark.parametrize("only_hr", [False, True])
+@pytest.mark.parametrize("subject", SUBJECTS)
+async def test_the_card_says_why_the_hire_date_is_locked(
+    office: Office,  # noqa: F811
+    subject,
+    only_hr,
+    imported,
+) -> None:
+    """`FR-EMP-001/12`: причина в карточке и отказ сервера совпадают; тому, кто карточки не
+    правит, о начальном остатке не сообщается."""
+    if imported:
+        await office.import_balance(subject)
+    if only_hr:
+        await office.switch("hr2", "off")
+    entered = {"initial_balance": 5} if imported else {}
+
+    for actor in ("hr", "admin", "admin2", "accountant", subject):
+        lock = (await office.get(actor, subject)).json()["hire_date_lock"]
+        if PEOPLE[actor] not in EDITORS:
+            expected = "role"
+        elif actor == subject:
+            expected = "own_card"
+        elif imported and actor != "hr" and not (only_hr and subject == "hr"):
+            expected = "initial_balance"
+        else:
+            expected = None
+        assert lock == expected, actor
+        if lock is None:
+            continue
+        await office.refused(office.put(actor, subject, **entered))
+        await office.refused(office.put(actor, subject))
+    if not (subject == "hr" and imported and not only_hr):
+        allowed = "admin" if subject == "hr" else "hr"
+        response = await office.put(allowed, subject, **entered)
+        assert (response.status_code, response.json()["hire_date_lock"]) == (200, None)

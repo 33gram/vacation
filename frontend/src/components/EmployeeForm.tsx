@@ -11,6 +11,11 @@ import type { EmployeeFormSubmitError } from "./employeeFormError";
 import { PasswordPolicyChecklist } from "./PasswordPolicyChecklist";
 
 const ACCESS_READ_ONLY_HINT = "Меняет системный администратор";
+const HIRE_DATE_LOCK_HINTS: Record<NonNullable<EmployeeCardOut["hire_date_lock"]>, string> = {
+  own_card: "Дату приёма в своей карточке меняет другой администратор",
+  initial_balance: "Вместе с датой приёма заново вводят начальный остаток, у вас нет на это права",
+  role: "У вас нет права менять дату приёма",
+};
 // Как в файле импорта (`FR-EMP-003/6`): неотрицательное, запятая или точка, два знака после неё.
 const INITIAL_BALANCE_FORMAT = /^\d{1,5}([.,]\d{1,2})?$/;
 
@@ -94,6 +99,9 @@ export function EmployeeForm({
   // e-mail снято: ошибку в поле, которое нельзя исправить, показывать незачем.
   const accessReadOnly = mode === "edit" && initialValues?.can_change_access === false;
   const accessHint = accessReadOnly ? ACCESS_READ_ONLY_HINT : undefined;
+
+  // Можно ли менять дату приёма, тоже решает сервер (`FR-EMP-001/12`).
+  const hireDateLock = (mode === "edit" && initialValues?.hire_date_lock) || null;
 
   // `FR-EMP-001/10`: дату и действующее значение присылает сервер, и только тому, кто вправе их
   // вводить. Поле пустое: число вводят осознанно, даже прежнее.
@@ -192,8 +200,17 @@ export function EmployeeForm({
       <Form.Item label="Должность" name="position" rules={[{ required: true }]}>
         <Input />
       </Form.Item>
-      <Form.Item label="Дата приёма" name="hire_date" rules={[{ required: true }]}>
-        <DatePicker format="DD.MM.YYYY" style={{ width: "100%" }} />
+      <Form.Item
+        label="Дата приёма"
+        name="hire_date"
+        rules={[{ required: true }]}
+        extra={hireDateLock ? HIRE_DATE_LOCK_HINTS[hireDateLock] : undefined}
+      >
+        <DatePicker
+          format="DD.MM.YYYY"
+          style={{ width: "100%" }}
+          disabled={hireDateLock !== null}
+        />
       </Form.Item>
       {asksInitialBalance && (
         <Form.Item

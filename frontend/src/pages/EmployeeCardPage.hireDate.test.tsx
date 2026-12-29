@@ -17,6 +17,7 @@ const INITIAL = { on_date: "2026-06-10", quantity: "5.00" };
 const CARD = {
   ...employeeResponse({ id: 2, full_name: "Петров Пётр Петрович", hire_date: "2026-03-01" }),
   initial_balance: INITIAL as typeof INITIAL | null,
+  hire_date_lock: null as string | null,
 };
 const CHANGE = {
   as_of: "2026-11-16",
@@ -307,5 +308,45 @@ describe("the balance shown before is not kept (ui.md §6, PR #223 review, findi
     expect(screen.queryByText(/^14,33 /)).not.toBeInTheDocument();
     release();
     expect((await screen.findAllByText(/^11 /)).length).toBeGreaterThan(0);
+  });
+});
+
+describe("the hire date the server does not let change (FR-EMP-001/12, T-M3-47)", () => {
+  const REASONS = {
+    own_card: "Дату приёма в своей карточке меняет другой администратор",
+    initial_balance:
+      "Вместе с датой приёма заново вводят начальный остаток, у вас нет на это права",
+  };
+
+  it.each(Object.entries(REASONS))("%s: read-only with the reason, the rest is saved", async (lock, reason) => {
+    const card = { ...CARD, initial_balance: null, hire_date_lock: lock };
+    const { sent, user, save } = await openForm(card, {
+      status: 200,
+      body: { ...card, position: "Главный", balance_change: null },
+    });
+
+    expect(screen.getByLabelText("Дата приёма")).toBeDisabled();
+    expect(screen.getByText(reason)).toBeInTheDocument();
+    const position = screen.getByLabelText("Должность");
+    await user.clear(position);
+    await user.type(position, "Главный");
+    await save();
+
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({
+      hire_date: "2026-03-01",
+      position: "Главный",
+      initial_balance: null,
+    });
+    expect(await screen.findByText("Главный")).toBeInTheDocument();
+  });
+
+  it("no reason from the server: the field is open and there is no hint", async () => {
+    await openForm(CARD);
+
+    expect(screen.getByLabelText("Дата приёма")).toBeEnabled();
+    for (const reason of Object.values(REASONS)) {
+      expect(screen.queryByText(reason)).not.toBeInTheDocument();
+    }
   });
 });

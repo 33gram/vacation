@@ -2,8 +2,8 @@
 `plan.md` §4 v1.60, «Согласование и отклонение»; `requirements.md` раздел 13 п. 67, 68, 71).
 
 Право - ОДНО условие к запросу (`closable_by`): им проверяется один шаг (`can_close_step`) и
-отбирается список «На согласовании» (`T-M3-27`). Второй копии правил не заводить; заместителя по
-делегированию добавляет сюда `T-M3-18`.
+отбирается список «На согласовании» (`T-M3-27`). Второй копии правил не заводить; «решает за HR» -
+`auth/hr_authority.decides_for_hr`; заместителя по делегированию добавляет сюда `T-M3-18`.
 
 Условие не смотрит, текущий ли шаг и на согласовании ли заявка: для этого `current_step_id`.
 Действующую учётную запись самого `actor` проверяет вход в запрос (`enforce_access`).
@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import ColumnElement, ScalarSelect, and_, exists, false, not_, or_, select, true
+from sqlalchemy import ColumnElement, ScalarSelect, and_, exists, not_, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -24,10 +24,9 @@ from app.models.approval_route import ROLE_HR_ADMIN, ROLE_MANAGER
 from app.models.approval_step import STEP_PENDING, ApprovalStep
 from app.models.employee import Employee
 from app.models.leave_request import PENDING, LeaveRequest
+from app.modules.auth.hr_authority import decides_for_hr
 from app.modules.auth.rbac import list_subordinate_employee_ids
 from app.modules.auth.repository import account_acts
-
-SYSTEM_ADMIN_ROLE = "system_admin"
 
 
 def current_step_id() -> ScalarSelect[int]:
@@ -64,30 +63,6 @@ def _under_someone_active() -> ColumnElement[bool]:
     return LeaveRequest.employee_id.in_(select(covered.c.id))
 
 
-def _closes_for_hr(actor: Account) -> ColumnElement[bool]:
-    """Решает ли `actor` там, где решает HR: любой `hr_admin`; по заявке самого HR-администратора,
-    когда другого действующего нет, - `system_admin` (п. 67)."""
-    if actor.role == ROLE_HR_ADMIN:
-        return true()
-    if actor.role != SYSTEM_ADMIN_ROLE:
-        return false()
-    own, other, card = aliased(Account), aliased(Account), aliased(Employee)
-    about_hr = exists().where(
-        own.employee_id == LeaveRequest.employee_id, own.role == ROLE_HR_ADMIN
-    )
-    another_hr = (
-        select(other.id)
-        .outerjoin(card, card.id == other.employee_id)
-        .where(
-            other.role == ROLE_HR_ADMIN,
-            other.employee_id.is_distinct_from(LeaveRequest.employee_id),
-            account_acts(other, card),
-        )
-        .exists()
-    )
-    return and_(about_hr, not_(another_hr))
-
-
 async def closable_by(session: AsyncSession, actor: Account) -> ColumnElement[bool]:
     """Условие «`actor` вправе закрыть этот шаг» для запроса, где `ApprovalStep` соединён со своей
     `LeaveRequest`. Состав команды читается здесь одним запросом."""
@@ -97,7 +72,7 @@ async def closable_by(session: AsyncSession, actor: Account) -> ColumnElement[bo
         account.employee_id == card.id,
         account_acts(account, card),
     )
-    for_hr = _closes_for_hr(actor)
+    for_hr = decides_for_hr(actor, LeaveRequest.employee_id)
     as_manager = and_(not_(addressee_acts), not_(_under_someone_active()), for_hr)
     not_own: ColumnElement[bool] = true()
     if actor.employee_id is not None:

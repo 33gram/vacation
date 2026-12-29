@@ -14,13 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account
 from app.models.employee import Employee
+from app.modules.auth.hr_authority import HR_ADMIN, SYSTEM_ADMIN
 from app.modules.auth.repository import acting_system_admins
 from app.schemas.employee import EmployeeUpdate
 
 logger = logging.getLogger(__name__)
 
-HR_ADMIN = "hr_admin"
-SYSTEM_ADMIN = "system_admin"
 ORDINARY = "employee"
 
 # Поле запроса -> текст отказа с машиночитаемым префиксом (`CLAUDE.md` «Соглашения»).

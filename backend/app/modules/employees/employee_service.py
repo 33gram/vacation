@@ -52,7 +52,8 @@ from app.modules.employees.access_rights import (
 from app.modules.employees.hire_date_change import (
     balance_change_date,
     check_initial_balance,
-    may_enter_initial_balance,
+    hire_date_rights,
+    refuse_own_hire_date,
 )
 from app.modules.employees.unique_violations import (
     UniqueValueConflictError,
@@ -179,15 +180,13 @@ async def to_employee_out(
     account = await get_account_by_employee_id(session, employee.id)
     if account is None:
         raise EmployeeAccountMissingError(f"У сотрудника {employee.id} нет учётной записи")
-    initial = (
-        await get_initial_balance(session, employee.id)
-        if may_enter_initial_balance(viewer)
-        else None
-    )
+    rights = await hire_date_rights(session, viewer, employee.id)
+    initial = rights.initial if rights.may_enter_initial else None
     return EmployeeCardOut(
         **_employee_out(employee, account, viewer).model_dump(),
         initial_balance=initial
         and InitialBalanceOut(on_date=initial.on_date, quantity=initial.quantity),
+        hire_date_lock=rights.lock,
     )
 
 
@@ -431,6 +430,9 @@ async def update_employee(
     Дата приёма позже начала действующего отсутствия - `AbsencesBeforeHireError` (`FR-EMP-001/9`,
     `requests/before_hire.py`), до любой записи.
 
+    Дату приёма в СВОЕЙ карточке не меняет никто (`refuse_own_hire_date`, `FR-EMP-001/11`): отказ
+    раньше прочих проверок даты и начального остатка.
+
     НАЧАЛЬНЫЙ ОСТАТОК (`FR-BAL-003/3`-`/5`): при смене даты приёма его вводят заново, правила - в
     `check_initial_balance`, тоже до любой записи. Общий остаток «до» считается перед записью и сам
     в журнал не пишет, «после» - по пересчитанному журналу (`/6`).
@@ -463,6 +465,9 @@ async def update_employee(
     require_access_change(actor, account, access_fields)
     await require_local_admin_left(session, actor, account, payload)
     actor_account_id = actor.id
+    rights = await hire_date_rights(session, actor, employee.id)
+    if payload.hire_date != employee.hire_date:
+        refuse_own_hire_date(actor, employee, rights)
 
     # `FR-EMP-004/3`, второй путь к инварианту «дата увольнения не раньше даты приёма» (ревью
     # PR #207): без этой проверки дата приёма уволенного сдвигалась позже даты увольнения, и
@@ -474,7 +479,7 @@ async def update_employee(
             "hire_date: Дата приёма не может быть позже даты увольнения "
             f"({employee.termination_date.strftime('%d.%m.%Y')})."
         )
-    await check_initial_balance(session, actor, employee, payload)
+    check_initial_balance(actor, employee, payload, rights)
     # `FR-EMP-001/9`, раздел 13 п. 86: под замком сотрудника и тоже до любой записи.
     if payload.hire_date > employee.hire_date:
         await refuse_absences_before(

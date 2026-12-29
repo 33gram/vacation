@@ -1261,6 +1261,33 @@ def _nothing_recalculated() -> RecalculationResult:
     return RecalculationResult(closed_years={}, catch_up=CatchUpResult({}, {}))
 
 
+def _accrual_days_differ(
+    old_hire_date: datetime.date,
+    new_hire_date: datetime.date,
+    year_start: datetime.date,
+    rules: Mapping[str, int],
+) -> bool:
+    """Приходятся ли шаги рабочего года `year_start` на разные дни по прежней и новой дате приёма.
+    Год, которого по прежней дате не было, не различается: по нему ещё ничего не начислено."""
+    if not is_working_year_start(old_hire_date, year_start):
+        return False
+    old, new = (
+        [
+            step.date
+            for step in accrual_steps(
+                hire_date=hire_date,
+                working_year_start=year_start,
+                as_of=datetime.date.max,
+                annual_norm=rules[ANNUAL_LEAVE_DAYS],
+                rounding_threshold_days=rules[MONTH_ROUNDING_THRESHOLD_DAYS],
+                excluded_days=0,
+            )
+        ]
+        for hire_date in (old_hire_date, new_hire_date)
+    )
+    return old != new
+
+
 async def recalculate_balance(
     session: AsyncSession,
     *,
@@ -1278,7 +1305,9 @@ async def recalculate_balance(
     оставить сотруднику неверный отпускной год). Журнал добавляемый, поэтому:
       1. по каждому рабочему году, которого при новой дате больше нет, пишется по
          `recalculation` на КАЖДЫЙ прежний шаг начисления: та же дата, та же
-         величина со знаком минус (`T-M2-32`); прежние строки не правятся;
+         величина со знаком минус (`T-M2-32`); прежние строки не правятся. Так же закрывается
+         сохранившийся год, шаги которого по новой дате приходятся на другие дни
+         (`_accrual_days_differ`: переход между 28 и 29 февраля);
       2. затем `accrue_all_working_years` начисляет по новым годам.
     Причина события формируется системой и называет прежнюю и новую дату.
 
@@ -1301,17 +1330,12 @@ async def recalculate_balance(
     только по `hire_date`; любое другое имя (например, `leave_category`) принимается,
     но событий не пишет: норма от него сегодня не зависит (`A-3.1`), и это
     намеренно, а не обработано.
-    Годы, оставшиеся прежними, пересчёту не подвергаются (начало года то же, норма та
-    же); уменьшение в сохранившемся году эта функция не производит.
-    ИСКЛЮЧЕНИЕ - переход даты приёма между 28 и 29 февраля: год с 28 февраля подходит обеим
-    датам и сохраняется, а шаги начисления в нём сдвинуты на день. Обычно остаток расходится с
-    расчётом один день в месяц; у уволенного в такой день расхождение остаётся (4,67 вместо 2,33,
-    `test_known_boundary_between_the_28th_and_the_29th_of_february`), исправляет его
-    корректировка.
+    Прочие годы, оставшиеся прежними, пересчёту не подвергаются (начало года, дни шагов и норма те
+    же); уменьшение в них эта функция не производит.
 
-    `BR-8` (`T-M2-32`), кроме исключения выше. Закрытие датировано днями ПРЕЖНИХ шагов,
-    поэтому НАЧИСЛЕННОЕ исчезнувшего года равно нулю на каждую дату, а сумма начисленного по всем
-    годам на любую дату равна расчёту по новой дате приёма (перебор каждого дня,
+    `BR-8` (`T-M2-32`). Закрытие датировано днями ПРЕЖНИХ шагов,
+    поэтому прежнее НАЧИСЛЕННОЕ закрытого года равно нулю на каждую дату, а сумма начисленного
+    по всем годам на любую дату равна расчёту по новой дате приёма (перебор каждого дня,
     `test_recalculation_close_dates.py`: сдвиги +1 день, +10 дней, +1 месяц, +3 месяца,
     -6 месяцев, целое число лет, уволенный, повторный пересчёт, возврат даты). ЦЕНА:
     начисленное прежнего года на ПРОШЛУЮ дату теперь нулевое - журнал «как было видно
@@ -1420,8 +1444,15 @@ async def recalculate_balance(
             "Карточка не изменена."
         )
 
+    rules = await get_ints(session, ANNUAL_LEAVE_DAYS, MONTH_ROUNDING_THRESHOLD_DAYS)
+    shifted = {
+        event.working_year_start
+        for event in events
+        if event.working_year_start not in vanishing
+        and _accrual_days_differ(old_hire_date, new_hire_date, event.working_year_start, rules)
+    }
     closed: dict[datetime.date, Decimal] = {}
-    for start in vanishing:
+    for start in sorted({*vanishing, *shifted}):
         year_events = [event for event in events if event.working_year_start == start]
         accrued = sum(
             (e.quantity for e in year_events if e.entry_type in ALREADY_ACCRUED_ENTRY_TYPES),
@@ -1460,7 +1491,9 @@ async def recalculate_balance(
                 entry_date=step_date,
                 reason=(
                     f"Пересчёт при изменении даты приёма с {old_hire_date:%d.%m.%Y} на "
-                    f"{new_hire_date:%d.%m.%Y}: закрыт рабочий год {start:%d.%m.%Y}-"
+                    f"{new_hire_date:%d.%m.%Y}: "
+                    f"{'закрыт' if start in vanishing else 'начислен заново'} "
+                    f"рабочий год {start:%d.%m.%Y}-"
                     f"{end - datetime.timedelta(days=1):%d.%m.%Y} (шаг {step_date:%d.%m.%Y}: "
                     f"{quantity} дн.)"
                 ),

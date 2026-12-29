@@ -140,7 +140,7 @@ class InitialBalanceOut(BaseModel):
 class BalanceChangeOut(BaseModel):
     """Общий остаток основного вида до и после смены даты приёма (`FR-BAL-003/6`)."""
 
-    as_of: datetime.date  # бизнес-день, у уволенного - дата увольнения
+    as_of: datetime.date  # бизнес-день, а если дата увольнения раньше него - она
     before: Decimal
     after: Decimal
     # Есть ли то, что HR ставил под прежнюю дату приёма: Система просит это проверить.

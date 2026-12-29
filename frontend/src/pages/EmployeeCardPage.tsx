@@ -121,6 +121,10 @@ export function EmployeeCardPage() {
       ? `${statusLabel} с ${formatDate(employee.termination_date)}`
       : statusLabel;
 
+  // Прежний остаток после правки и увольнения неверен. Кэш УДАЛЯЕТСЯ, а не помечается устаревшим:
+  // устаревшее число стояло бы на экране до нового ответа, рядом с новой полосой (`ui.md` §6).
+  const forgetBalances = () => queryClient.removeQueries({ queryKey: ["balances", employeeId] });
+
   const handleSubmit = async (values: EmployeeFormValues): Promise<EmployeeFormSubmitError | null> => {
     // PUT — полная замена (`EmployeeUpdate`): отправляется ВЕСЬ состав
     // полей формы, а не только изменённое — `EmployeeForm.handleFinish`
@@ -149,6 +153,7 @@ export function EmployeeCardPage() {
     }
 
     const { balance_change: change, ...card } = data;
+    forgetBalances();
     await queryClient.setQueryData(["employee", employeeId], card);
     await queryClient.invalidateQueries({ queryKey: ["employees"] });
     setBalanceChange(change ?? null); // сервер старой версии поля не пришлёт
@@ -182,6 +187,7 @@ export function EmployeeCardPage() {
       absences_after_termination: absences,
       ...card
     } = data;
+    forgetBalances();
     await queryClient.setQueryData(["employee", employeeId], card);
     await queryClient.invalidateQueries({ queryKey: ["employees"] });
     setDeactivateWarning(lateEventsWarning(lateEvents));

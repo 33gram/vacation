@@ -76,7 +76,7 @@ async def check_initial_balance(
 
 
 def balance_change_date(employee: Employee, today: datetime.date) -> datetime.date:
-    """День, на который карточка показывает остаток до и после: бизнес-день, у уволенного - дата
-    увольнения."""
-    return employee.termination_date or today
+    """День, на который карточка показывает остаток до и после (`FR-BAL-003/6`): бизнес-день, а у
+    уже уволенного - дата увольнения. Будущее увольнение дня не сдвигает: был бы прогноз."""
+    return min(today, employee.termination_date or today)
 

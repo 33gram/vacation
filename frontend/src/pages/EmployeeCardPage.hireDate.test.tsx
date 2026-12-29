@@ -4,7 +4,13 @@ import { describe, expect, it } from "vitest";
 
 import { setAccessToken } from "../app/auth";
 import { setFetchHandler } from "../test-utils/fetchMock";
-import { departmentResponse, employeeResponse, meResponse } from "../test-utils/fixtures";
+import {
+  departmentResponse,
+  balancesResponse,
+  employeeResponse,
+  leaveTypeBalanceResponse,
+  meResponse,
+} from "../test-utils/fixtures";
 import { renderApp } from "../test-utils/renderApp";
 
 const INITIAL = { on_date: "2026-06-10", quantity: "5.00" };
@@ -211,5 +217,95 @@ describe("the balance before and after a new hire date (FR-BAL-003/6, T-M3-46)",
     await save();
 
     await waitFor(() => expect(screen.queryByText(/^Остаток на/)).not.toBeInTheDocument());
+  });
+});
+
+describe("the balance shown before is not kept (ui.md §6, PR #223 review, finding 5)", () => {
+  const LAST_DAY = "2026-10-26"; // день сессии: он же стоит в окне увольнения
+  const balances = (total: string) =>
+    balancesResponse([leaveTypeBalanceResponse({ total_balance: total, balance: total })], {
+      as_of: LAST_DAY,
+    });
+
+  /** Первый ответ об остатке - 14,33, следующий придержан до `release`. */
+  function mockHeldBalance(card: typeof CARD, action: string, answer: unknown) {
+    let release = () => {};
+    const held = new Promise<Answer>((resolve) => {
+      release = () => resolve({ status: 200, body: balances("11.00") });
+    });
+    let asked = 0;
+    setAccessToken("token");
+    setFetchHandler((method, pathname) => {
+      if (method === "GET" && pathname === "/api/auth/me") {
+        return { status: 200, body: meResponse({ role: "hr_admin" }) };
+      }
+      if (method === "GET" && pathname === "/api/departments") {
+        return { status: 200, body: [departmentResponse({ id: 1 })] };
+      }
+      if (method === "GET" && pathname === "/api/employees") {
+        return { status: 200, body: [card] };
+      }
+      if (method === "GET" && pathname === "/api/employees/2") {
+        return { status: 200, body: card };
+      }
+      if (method === "GET" && pathname === "/api/employees/2/balances") {
+        asked += 1;
+        return card.employment_status === "terminated" && asked === 1
+          ? { status: 200, body: balances("14.33") }
+          : held;
+      }
+      if (`${method} ${pathname}` === action) {
+        return { status: 200, body: answer };
+      }
+      return null;
+    });
+    return { release };
+  }
+
+  it("after a save the block waits for the new answer instead of the old number", async () => {
+    const card = {
+      ...CARD,
+      initial_balance: null,
+      employment_status: "terminated" as const,
+      termination_date: LAST_DAY,
+    };
+    const { release } = mockHeldBalance(card, "PUT /api/employees/2", {
+      ...card,
+      hire_date: "2026-03-12",
+      balance_change: { ...CHANGE, as_of: LAST_DAY, before: "14.33", after: "11.00" },
+    });
+    renderApp("/employees/2");
+    const user = userEvent.setup();
+    expect((await screen.findAllByText(/^14,33 /)).length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: "Редактировать" }));
+    await user.click(await screen.findByRole("button", { name: "Сохранить" }));
+
+    await screen.findByText("Остаток на 26.10.2026: был 14,33, стал 11");
+    await screen.findByRole("region", { name: "Остаток отпуска на дату увольнения" });
+    expect(screen.queryByText(/^14,33 /)).not.toBeInTheDocument();
+    release();
+    expect((await screen.findAllByText(/^11 /)).length).toBeGreaterThan(0);
+  });
+
+  it("after a dismissal the number seen earlier for the same day is not shown", async () => {
+    const { release } = mockHeldBalance(CARD, "POST /api/employees/2/deactivate", {
+      ...CARD,
+      employment_status: "terminated",
+      termination_date: LAST_DAY,
+      events_after_termination: 0,
+      absences_after_termination: [],
+    });
+    const { queryClient } = renderApp("/employees/2");
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: CARD.full_name });
+    queryClient.setQueryData(["balances", 2, LAST_DAY], balances("14.33"));
+    await user.click(screen.getByRole("button", { name: "Деактивировать" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Деактивировать" }));
+
+    await screen.findByRole("region", { name: "Остаток отпуска на дату увольнения" });
+    expect(screen.queryByText(/^14,33 /)).not.toBeInTheDocument();
+    release();
+    expect((await screen.findAllByText(/^11 /)).length).toBeGreaterThan(0);
   });
 });

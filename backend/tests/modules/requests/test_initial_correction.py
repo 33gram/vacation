@@ -226,6 +226,38 @@ async def test_the_balance_before_counts_the_unrecorded_accrual_and_writes_nothi
     assert {e.working_year_start for e in await entries(person, ACCRUAL, RECALCULATION)} == {MOVED}
 
 
+@pytest.mark.parametrize("last_day", [D(2027, 1, 31), D(2033, 1, 31)])
+async def test_the_day_shown_before_a_future_dismissal_is_today(
+    db_session, monkeypatch, last_day
+) -> None:
+    """`FR-BAL-003/6` (`PR #223 review`, находка 2): увольнение ещё впереди - числа на сегодня, а не
+    прогноз."""
+    person = await imported(db_session, monkeypatch)
+    today = D(2026, 12, 29)
+    _clock(monkeypatch, today)
+    before = person.expected(today)
+    await person.fire(last_day)
+
+    change = await person.move(MOVED, 5)
+
+    assert (change.as_of, change.before, change.after) == (today, before, person.expected(today))
+
+
+async def test_a_dismissal_before_the_day_of_the_balance_hides_the_entered_value(
+    db_session, monkeypatch
+) -> None:
+    """Граница (`PR #223 review`, находка 4): ввод обязателен, но остаток на дату увольнения он не
+    меняет - начальный остаток датирован позже."""
+    person = await imported(db_session, monkeypatch)
+    await person.fire(D(2026, 5, 31))
+    with pytest.raises(ValueError, match="^initial_balance: "):
+        await person.move(MOVED)
+
+    change = await person.move(MOVED, 4)
+
+    assert (change.as_of, change.before, change.after) == (D(2026, 5, 31), 0, 0)
+
+
 async def test_the_day_shown_to_a_dismissed_employee_is_the_last_one(
     db_session, monkeypatch
 ) -> None:

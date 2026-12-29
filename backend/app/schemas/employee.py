@@ -14,6 +14,9 @@ from app.schemas.types import DbId, SafeSecret, SafeText
 
 WorkScheduleType = Literal["standard", "shift"]
 EmployeeAuthType = Literal["ldap", "local"]
+# Почему спрашивающий не вправе менять дату приёма (`employees/hire_date_change.py`): карточка своя;
+# вместе с датой вводят начальный остаток, а права на него нет; карточки он не правит вовсе.
+HireDateLock = Literal["own_card", "initial_balance", "role"]
 
 
 class EmployeeOut(BaseModel):

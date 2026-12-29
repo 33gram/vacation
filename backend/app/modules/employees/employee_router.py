@@ -40,7 +40,7 @@ from app.modules.employees.access_rights import (
     DeactivationForbiddenError,
     LastSystemAdminError,
 )
-from app.modules.employees.hire_date_change import InitialBalanceForbiddenError
+from app.modules.employees.hire_date_change import HireDateForbiddenError
 from app.modules.employees.import_parsing import ImportFileError, parse_import_file
 from app.modules.employees.import_service import import_employees
 from app.modules.employees.unique_violations import UniqueValueConflictError
@@ -184,7 +184,7 @@ async def update_employee(
         )
     except employee_service.EmployeeNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
-    except (AccessChangeForbiddenError, InitialBalanceForbiddenError) as exc:
+    except (AccessChangeForbiddenError, HireDateForbiddenError) as exc:
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
     except (
         AbsencesBeforeHireError,

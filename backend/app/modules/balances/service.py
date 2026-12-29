@@ -151,8 +151,9 @@ AUTOMATIC_ENTRY_TYPES = (ACCRUAL, RECALCULATION)
 NOT_REPORTED_AFTER_TERMINATION = (*AUTOMATIC_ENTRY_TYPES, USAGE, USAGE_REVERSAL)
 
 # События, которые смене даты приёма НЕ мешают (`FR-BAL-003/2`, `/3`, раздел 13 п. 84, 85, 87):
-# начисленное закрывает пересчёт, остальные остаются на прежнем рабочем году и входят в общий
-# остаток; отметка фиксации величины не несёт. Перечень РАЗРЕШЁННЫХ, а не запрещённых: новый тип
+# начисленное закрывает пересчёт, начальный остаток он переносит (`_move_initial_balance`),
+# остальные остаются на прежнем рабочем году и входят в общий остаток; отметка фиксации
+# величины не несёт. Перечень РАЗРЕШЁННЫХ, а не запрещённых: новый тип
 # события даёт отказ, пока о нём не решат.
 _NOT_HINDERING_NEW_HIRE_DATE = (
     *ALREADY_ACCRUED_ENTRY_TYPES,
@@ -843,7 +844,7 @@ class ImportCover:
     on_date: datetime.date
 
 
-async def _latest_import(
+async def _initial_balance_cover(
     session: AsyncSession, employee: Employee, leave_type_id: int
 ) -> ImportCover | None:
     """Начальный остаток с самой поздней датой по этому виду: по нему считается, что закрыто для
@@ -1087,7 +1088,7 @@ async def accrue_leave(
     except ValueError as error:
         raise BalanceEntryError(str(error)) from error
 
-    cover = await _latest_import(session, employee, leave_type_id)
+    cover = await _initial_balance_cover(session, employee, leave_type_id)
     if cover is not None and cover.year_start > accrual.working_year_start:
         raise AccrualClosedError(_closed_by_import_message(accrual.working_year_start, cover))
 
@@ -1213,7 +1214,7 @@ async def accrue_all_working_years(
     # `zone` - пояс, уже прочитанный вызывающим (один запрос параметра на операцию, PR #198);
     # без него `business_date_of` читает параметр сам.
     card_date = await business_date_of(session, employee.created_at, zone=zone)
-    cover = await _latest_import(session, employee, leave_type_id)
+    cover = await _initial_balance_cover(session, employee, leave_type_id)
     starts = working_year_starts(employee.hire_date, as_of)
     accrued: dict[datetime.date, Decimal] = {}
     skipped: dict[datetime.date, str] = {}

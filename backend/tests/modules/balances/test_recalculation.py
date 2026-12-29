@@ -357,8 +357,8 @@ def _import_event(
     on_date: datetime.date = D(2026, 1, 1),
 ) -> LeaveBalanceEntry:
     # `on_date` по умолчанию (01.01.2026) для приёма 10.03.2026 НАМЕРЕННО раньше приёма: такой
-    # остаток не закрывает ничего (`_latest_import`), тесты с ним проверяют год и барьер. Для
-    # года с 10.03.2025 та же дата внутри года. Тесты на дату задают `on_date` явно.
+    # остаток не закрывает ничего (`_initial_balance_cover`), тесты с ним проверяют год и барьер.
+    # Для года с 10.03.2025 та же дата внутри года. Тесты на дату задают `on_date` явно.
     return LeaveBalanceEntry(
         employee_id=ctx.employee_id,
         leave_type_id=ctx.leave_type_id,
@@ -393,14 +393,14 @@ async def test_fr_bal_001_4_the_import_year_accrues_only_the_steps_after_the_imp
     assert await _accrue(db_session, ctx, AS_OF) == Decimal(0)  # повтор ничего не пишет
 
 
-async def test_fr_bal_001_4_the_latest_import_by_date_wins_when_there_are_two(
+async def test_fr_bal_001_4_the_initial_balance_cover_by_date_wins_when_there_are_two(
     db_session,
 ) -> None:
     # Два события `initial_import` по одному виду достижимы НЕ из файла (импорт создаёт
-    # карточку один раз), а прямой записью. Тест фиксирует намерение `_latest_import`: покрытие
-    # задаёт САМОЕ ПОЗДНЕЕ по дате (мутация `desc` -> `asc` красит его). Остаток на 01.09.2026
-    # покрывает шаги 1-6 (14,00), начисляются 24.09 и 24.10: 18,67 - 14,00 = 4,67; если бы
-    # победил ранний (01.05.2026), вышло бы 14,00.
+    # карточку один раз), а прямой записью. Тест фиксирует намерение `_initial_balance_cover`:
+    # покрытие задаёт САМОЕ ПОЗДНЕЕ по дате (мутация `desc` -> `asc` красит его). Остаток на
+    # 01.09.2026 покрывает шаги 1-6 (14,00), начисляются 24.09 и 24.10: 18,67 - 14,00 = 4,67;
+    # если бы победил ранний (01.05.2026), вышло бы 14,00.
     ctx = await _hired(db_session, D(2026, 3, 10))
     db_session.add(_import_event(ctx, D(2026, 3, 10), Decimal("5"), on_date=D(2026, 5, 1)))
     db_session.add(_import_event(ctx, D(2026, 3, 10), Decimal("1"), on_date=D(2026, 9, 1)))

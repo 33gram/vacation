@@ -1,6 +1,8 @@
 import type { components } from "../api/generated/schema";
 
 export type EmployeeOut = components["schemas"]["EmployeeOut"];
+/** Одна карточка: сверх `EmployeeOut` - начальный остаток, если смотрящий вправе его вводить. */
+export type EmployeeCardOut = components["schemas"]["EmployeeCardOut"];
 
 // Размеры экранов сотрудника для каркаса загрузки (`ui.md` §4): полей формы (в режиме
 // создания по умолчанию, без поля пароля) и блоков карточки. Сверяются с отрисованным экраном

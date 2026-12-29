@@ -28,7 +28,13 @@ from app.modules.balances.service import (
 )
 from app.modules.employees.employee_service import deactivate_employee, update_employee
 from app.modules.requests.service import LeaveRequestError
+from app.modules.requests.transfer import (
+    TransferDeadlineNotConfirmedError,
+    create_transfer_request,
+    usage_deadline,
+)
 from app.schemas.employee import EmployeeDeactivate, EmployeeUpdate
+from app.schemas.leave_request import LeaveTransferCreate
 from tests.modules.auth.factories import bearer_header, make_department
 from tests.modules.requests.helpers import kind_by_code, load_calendar
 from tests.modules.requests.test_leave_usage import DAY, Case, D, _case, _clock
@@ -296,6 +302,34 @@ async def test_the_journal_goes_on_after_a_new_hire_date(person, monkeypatch, mo
         await person.move(HIRED)
 
     await person.check(today, [D(2026, 1, 5), D(2026, 6, 1), D(2026, 11, 16)])
+
+
+async def test_a_transferred_leave_is_transferred_again_after_a_new_hire_date(person) -> None:
+    """`FR-REQ-004`, п. 56 (`PR #222 review`, С4): первая заявка цепочки (01.12.2026) теперь раньше
+    даты приёма, рабочий год отпуска - по дате приёма: 10.12.2026 - 10.12.2027."""
+    await load_calendar(person.session, (2029,))
+    original = await person.case.leave(14, D(2026, 12, 1))
+    first = await person.case.approve(await person.case.transfer(original, D(2027, 1, 18), 14))
+    assert await usage_deadline(person.session, first) == D(2027, 12, 31)
+    await person.move(D(2026, 12, 10))
+
+    with pytest.raises(TransferDeadlineNotConfirmedError) as refusal:
+        await create_transfer_request(
+            person.session,
+            first.id,
+            LeaveTransferCreate(start_date=D(2028, 12, 4), quantity=Decimal(14)),
+            actor=await person.case.actor(),
+        )
+    assert refusal.value.last_day == D(2028, 12, 9)
+    second = await create_transfer_request(
+        person.session,
+        first.id,
+        LeaveTransferCreate(start_date=D(2027, 2, 1), quantity=Decimal(14)),
+        actor=await person.case.actor(),
+    )
+
+    for request in (original, first, second.request):
+        assert await usage_deadline(person.session, request) == D(2028, 12, 9)
 
 
 async def test_known_boundary_a_new_hire_date_may_leave_a_minus_and_it_is_shown(person) -> None:

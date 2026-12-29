@@ -57,6 +57,7 @@ export const FIELD_ERROR_PREFIXES = [
   "as_of",
   "termination_date",
   "hire_date",
+  "initial_balance",
   "leave_type_id",
   "start_date",
   "end_date",

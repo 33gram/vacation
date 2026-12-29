@@ -17,6 +17,7 @@ USAGE_REVERSAL = "usage_reversal"  # T-M3-34: возврат при отмене
 MANUAL_ADJUSTMENT = "manual_adjustment"  # T-M2-08 (FR-BAL-004)
 RECALCULATION = "recalculation"  # T-M2-07: пересчёт при правке кадровых данных (FR-BAL-003)
 INITIAL_IMPORT = "initial_import"  # T-M1-36: начальный остаток при импорте (FR-EMP-003)
+INITIAL_CORRECTION = "initial_correction"  # T-M3-46: уточнение при смене даты приёма (FR-BAL-003)
 TERMINATION_CLOSEOUT = "termination_closeout"  # T-M1-37: фиксация при увольнении (FR-EMP-004)
 
 LEAVE_BALANCE_ENTRY_TYPES = (
@@ -27,24 +28,26 @@ LEAVE_BALANCE_ENTRY_TYPES = (
     RECALCULATION,
     INITIAL_IMPORT,
     TERMINATION_CLOSEOUT,
+    INITIAL_CORRECTION,
 )
 
 # Соглашение о знаке: знак несёт `quantity`, остаток — чистая SUM. Закреплено
 # CHECK по типу события (иначе ошибка знака — тихая ошибка остатка).
 POSITIVE_ENTRY_TYPES = (ACCRUAL, USAGE_REVERSAL, INITIAL_IMPORT)
 NEGATIVE_ENTRY_TYPES = (USAGE,)
-NONZERO_ENTRY_TYPES = (MANUAL_ADJUSTMENT, RECALCULATION)
+NONZERO_ENTRY_TYPES = (MANUAL_ADJUSTMENT, RECALCULATION, INITIAL_CORRECTION)
 # Отметки факта, остатка не меняющие (`FR-EMP-004/6`, решение заказчика `T-M1-37`, `0012`).
 ZERO_ENTRY_TYPES = (TERMINATION_CLOSEOUT,)
 # FR-BAL-003/004: причина именно у этих событий.
-REASON_REQUIRED_ENTRY_TYPES = (MANUAL_ADJUSTMENT, RECALCULATION)
-# Автор ОБЯЗАТЕЛЕН у этих четырёх типов; у остальных трёх (`accrual`, `usage`,
+REASON_REQUIRED_ENTRY_TYPES = (MANUAL_ADJUSTMENT, RECALCULATION, INITIAL_CORRECTION)
+# Автор ОБЯЗАТЕЛЕН у этих пяти типов; у остальных трёх (`accrual`, `usage`,
 # `usage_reversal`) база его не требует. У списания и возврата сервис пишет согласовавшего.
 ACTOR_REQUIRED_ENTRY_TYPES = (
     MANUAL_ADJUSTMENT,
     RECALCULATION,
     INITIAL_IMPORT,
     TERMINATION_CLOSEOUT,
+    INITIAL_CORRECTION,
 )
 # Ссылка на заявку есть у этих типов и только у них.
 REQUEST_ENTRY_TYPES = (USAGE, USAGE_REVERSAL)

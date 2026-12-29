@@ -155,7 +155,7 @@ async def test_fr_bal_003_an_employee_without_accrual_events_gets_nothing_writte
     assert await _events(db_session, employee.id) == []
 
 
-async def test_fr_bal_003_3_an_initial_balance_of_a_vanishing_year_is_a_409_and_changes_nothing(
+async def test_fr_bal_003_3_an_initial_balance_not_entered_is_a_400_and_changes_nothing(
     db_session, api_client
 ) -> None:
     ctx, employee, admin, department = await _setup(db_session)
@@ -180,10 +180,9 @@ async def test_fr_bal_003_3_an_initial_balance_of_a_vanishing_year_is_a_409_and_
         f"/api/employees/{employee.id}", json=payload, headers=headers
     )
 
-    # Конфликт с уже записанными событиями - 409 с префиксом поля (`CLAUDE.md` «Соглашения»).
-    assert response.status_code == 409
+    assert response.status_code == 400
     detail = response.json()["detail"]
-    assert detail.startswith("hire_date: ") and "начальный остаток 4.00" in detail
+    assert detail.startswith("initial_balance: ") and detail.endswith("Сейчас он равен 4.")
     # Сессия теста общая с приложением; откат возвращает её к последнему `commit`, как закрытие
     # сессии в `get_db_session`: остаётся только то, что запрос закоммитил бы.
     await db_session.rollback()

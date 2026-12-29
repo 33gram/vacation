@@ -18,6 +18,7 @@ from sqlalchemy import func, select, text
 from app.models.employee import Employee
 from app.models.leave_balance_entry import (
     ACCRUAL,
+    INITIAL_CORRECTION,
     INITIAL_IMPORT,
     RECALCULATION,
     USAGE,
@@ -234,22 +235,19 @@ async def test_fr_bal_003_2_a_manual_adjustment_stays_in_the_vanished_year(db_se
     assert await get_total_balance(db_session, ctx.employee_id, ctx.leave_type_id) == accrued + 3
 
 
-async def test_fr_bal_003_a_vanishing_year_with_an_initial_import_is_refused(db_session) -> None:
+async def test_fr_bal_003_3_an_initial_import_stays_in_the_vanished_year(db_session) -> None:
+    """`FR-BAL-003/3`, раздел 13 п. 87: отказа нет, событие импорта остаётся как было."""
     ctx = await _hired(db_session, D(2026, 3, 10))
-    await _accrue(db_session, ctx, AS_OF)
-    db_session.add(_import_event(ctx, D(2026, 3, 10), Decimal("4")))
+    db_session.add(_import_event(ctx, D(2026, 3, 10), Decimal("4"), D(2026, 5, 1)))
     await db_session.flush()
+    await _accrue(db_session, ctx, AS_OF)
     await _set_hire(db_session, ctx, D(2026, 3, 20))
-    before = len(await _events(db_session, ctx))
 
-    with pytest.raises(BalanceConflictError) as refusal:
-        await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
+    result = await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
 
-    text = str(refusal.value)
-    assert text.startswith("hire_date: Дату приёма изменить нельзя")
-    assert "начальный остаток 4.00 от " in text and "(рабочий год с 10.03.2026)" in text
-    assert "списан" not in text and "отпуска" not in text
-    assert len(await _events(db_session, ctx)) == before
+    assert await _balance(db_session, ctx, D(2026, 3, 10)) == 4
+    accrued = sum(result.catch_up.accrued.values())
+    assert await get_total_balance(db_session, ctx.employee_id, ctx.leave_type_id) == accrued + 4
 
 
 async def test_fr_bal_003_3_an_event_of_an_unknown_type_is_refused(db_session) -> None:
@@ -317,6 +315,7 @@ async def test_fr_bal_003_a_card_without_the_new_hire_date_is_refused(db_session
 def test_the_already_accrued_types_are_accrual_and_recalculation_only() -> None:
     assert ALREADY_ACCRUED_ENTRY_TYPES == (ACCRUAL, RECALCULATION)
     assert INITIAL_IMPORT not in ALREADY_ACCRUED_ENTRY_TYPES
+    assert INITIAL_CORRECTION not in ALREADY_ACCRUED_ENTRY_TYPES
 
 
 async def test_fr_bal_003_accrual_after_a_recalculation_on_the_same_date_writes_nothing(
@@ -357,11 +356,9 @@ def _import_event(
     quantity: Decimal,
     on_date: datetime.date = D(2026, 1, 1),
 ) -> LeaveBalanceEntry:
-    # `on_date` по умолчанию (01.01.2026) для года с 10.03.2026 НАМЕРЕННО лежит вне года: тесты,
-    # которые берут его по умолчанию, проверяют год и барьер, а не дату, и результат от неё не
-    # зависит (шагов с датой не позже 01.01.2026 в таком году нет, покрытие пусто). Для года
-    # с 10.03.2025 та же дата внутри года. Не «чинить» согласованием с годом: тесты на дату
-    # задают `on_date` явно.
+    # `on_date` по умолчанию (01.01.2026) для приёма 10.03.2026 НАМЕРЕННО раньше приёма: такой
+    # остаток не закрывает ничего (`_initial_balance_cover`), тесты с ним проверяют год и барьер.
+    # Для года с 10.03.2025 та же дата внутри года. Тесты на дату задают `on_date` явно.
     return LeaveBalanceEntry(
         employee_id=ctx.employee_id,
         leave_type_id=ctx.leave_type_id,
@@ -396,14 +393,14 @@ async def test_fr_bal_001_4_the_import_year_accrues_only_the_steps_after_the_imp
     assert await _accrue(db_session, ctx, AS_OF) == Decimal(0)  # повтор ничего не пишет
 
 
-async def test_fr_bal_001_4_the_latest_import_by_date_wins_when_there_are_two(
+async def test_fr_bal_001_4_the_initial_balance_cover_by_date_wins_when_there_are_two(
     db_session,
 ) -> None:
     # Два события `initial_import` по одному виду достижимы НЕ из файла (импорт создаёт
-    # карточку один раз), а прямой записью. Тест фиксирует намерение `_latest_import`: покрытие
-    # задаёт САМОЕ ПОЗДНЕЕ по дате (мутация `desc` -> `asc` красит его). Остаток на 01.09.2026
-    # покрывает шаги 1-6 (14,00), начисляются 24.09 и 24.10: 18,67 - 14,00 = 4,67; если бы
-    # победил ранний (01.05.2026), вышло бы 14,00.
+    # карточку один раз), а прямой записью. Тест фиксирует намерение `_initial_balance_cover`:
+    # покрытие задаёт САМОЕ ПОЗДНЕЕ по дате (мутация `desc` -> `asc` красит его). Остаток на
+    # 01.09.2026 покрывает шаги 1-6 (14,00), начисляются 24.09 и 24.10: 18,67 - 14,00 = 4,67;
+    # если бы победил ранний (01.05.2026), вышло бы 14,00.
     ctx = await _hired(db_session, D(2026, 3, 10))
     db_session.add(_import_event(ctx, D(2026, 3, 10), Decimal("5"), on_date=D(2026, 5, 1)))
     db_session.add(_import_event(ctx, D(2026, 3, 10), Decimal("1"), on_date=D(2026, 9, 1)))
@@ -697,7 +694,7 @@ async def test_fr_bal_003_a_shift_by_whole_years_keeps_an_import_in_the_survivin
     db_session,
 ) -> None:
     ctx = await _hired(db_session, D(2026, 3, 10))
-    db_session.add(_import_event(ctx, D(2026, 3, 10), Decimal("5")))
+    db_session.add(_import_event(ctx, D(2026, 3, 10), Decimal("5"), D(2026, 3, 10)))
     await db_session.flush()
     await _set_hire(db_session, ctx, D(2025, 3, 10))
 
@@ -705,7 +702,7 @@ async def test_fr_bal_003_a_shift_by_whole_years_keeps_an_import_in_the_survivin
 
     assert result.closed_years == {}  # год с импортом сохранился - отказа нет
     assert D(2025, 3, 10) in result.catch_up.skipped  # год ДО импорта закрыт им целиком
-    # `FR-BAL-001/4`: год самого остатка закрыт лишь до его даты (01.01.2026, до начала года -
+    # `FR-BAL-001/4`: год самого остатка закрыт лишь до его даты (10.03.2026, первый день года -
     # шагов нет), поэтому начисляется весь, 18,67 к 24.10.2026.
     assert result.catch_up.accrued == {D(2026, 3, 10): Decimal("18.67")}
     assert await _balance(db_session, ctx, D(2026, 3, 10)) == Decimal("23.67")

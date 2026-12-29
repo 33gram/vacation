@@ -14,8 +14,9 @@ import { EmployeeForm } from "../components/EmployeeForm";
 import type { EmployeeFormValues } from "../components/EmployeeForm";
 import { parseEmployeeFormError } from "../components/employeeFormError";
 import type { EmployeeFormSubmitError } from "../components/employeeFormError";
+import { HireDateChangeAlert } from "../components/HireDateChangeAlert";
 import { TerminatedBalanceBlock } from "../components/TerminatedBalanceBlock";
-import { lateEventsWarning, type AbsenceAfterTermination } from "../entities/balance";
+import { lateEventsWarning, type AbsenceAfterTermination, type BalanceChange } from "../entities/balance";
 import { departmentNameById } from "../entities/department";
 import {
   AUTH_TYPE_LABELS,
@@ -79,6 +80,8 @@ export function EmployeeCardPage() {
   // карточкой, пока его не закроют (деактивация прошла, отказа нет).
   const [deactivateWarning, setDeactivateWarning] = useState<string | null>(null);
   const [leftAbsences, setLeftAbsences] = useState<readonly AbsenceAfterTermination[]>();
+  // Остаток до и после последней смены даты приёма (`FR-BAL-003/6`): снимок ответа правки.
+  const [balanceChange, setBalanceChange] = useState<BalanceChange | null>(null);
   const [deactivating, setDeactivating] = useState(false);
 
   const employeeQuery = useEmployeeQuery(employeeId);
@@ -118,6 +121,10 @@ export function EmployeeCardPage() {
       ? `${statusLabel} с ${formatDate(employee.termination_date)}`
       : statusLabel;
 
+  // Прежний остаток после правки и увольнения неверен. Кэш УДАЛЯЕТСЯ, а не помечается устаревшим:
+  // устаревшее число стояло бы на экране до нового ответа, рядом с новой полосой (`ui.md` §6).
+  const forgetBalances = () => queryClient.removeQueries({ queryKey: ["balances", employeeId] });
+
   const handleSubmit = async (values: EmployeeFormValues): Promise<EmployeeFormSubmitError | null> => {
     // PUT — полная замена (`EmployeeUpdate`): отправляется ВЕСЬ состав
     // полей формы, а не только изменённое — `EmployeeForm.handleFinish`
@@ -131,6 +138,7 @@ export function EmployeeCardPage() {
         department_id: values.department_id,
         position: values.position,
         hire_date: values.hire_date,
+        initial_balance: values.initial_balance,
         manager_id: values.manager_id,
         email: values.email,
         work_schedule_type: values.work_schedule_type,
@@ -144,8 +152,11 @@ export function EmployeeCardPage() {
       return parseEmployeeFormError(error.detail, "Не удалось сохранить карточку.");
     }
 
-    await queryClient.setQueryData(["employee", employeeId], data);
+    const { balance_change: change, ...card } = data;
+    forgetBalances();
+    await queryClient.setQueryData(["employee", employeeId], card);
     await queryClient.invalidateQueries({ queryKey: ["employees"] });
+    setBalanceChange(change ?? null); // сервер старой версии поля не пришлёт
     setIsEditing(false);
     return null;
   };
@@ -176,6 +187,7 @@ export function EmployeeCardPage() {
       absences_after_termination: absences,
       ...card
     } = data;
+    forgetBalances();
     await queryClient.setQueryData(["employee", employeeId], card);
     await queryClient.invalidateQueries({ queryKey: ["employees"] });
     setDeactivateWarning(lateEventsWarning(lateEvents));
@@ -232,6 +244,11 @@ export function EmployeeCardPage() {
         )}
       </Modal>
 
+      <HireDateChangeAlert
+        change={balanceChange}
+        onClose={() => setBalanceChange(null)}
+        style={{ marginTop: 16 }}
+      />
       {deactivateWarning && (
         <Alert
           type="warning"

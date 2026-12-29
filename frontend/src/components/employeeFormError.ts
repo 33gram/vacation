@@ -9,6 +9,7 @@ const EMPLOYEE_FORM_FIELDS = [
   "department_id",
   "position",
   "hire_date",
+  "initial_balance",
   "manager_id",
   "email",
   "work_schedule_type",

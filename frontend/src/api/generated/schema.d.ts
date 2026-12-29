@@ -629,6 +629,25 @@ export interface components {
             entry_date?: string | null;
         };
         /**
+         * BalanceChangeOut
+         * @description Общий остаток основного вида до и после смены даты приёма (`FR-BAL-003/6`).
+         */
+        BalanceChangeOut: {
+            /**
+             * As Of
+             * Format: date
+             */
+            as_of: string;
+            /** Before */
+            before: string;
+            /** After */
+            after: string;
+            /** Has Initial Balance */
+            has_initial_balance: boolean;
+            /** Has Adjustments */
+            has_adjustments: boolean;
+        };
+        /**
          * BalanceEntryOut
          * @description Событие истории остатка. `actor_name` - ТОЛЬКО подпись автора: идентификатор
          *     аккаунта в ответ не отдаётся (внутренний). «Система» - начисляет система; ФИО -
@@ -642,7 +661,7 @@ export interface components {
              * Entry Type
              * @enum {string}
              */
-            entry_type: "accrual" | "usage" | "usage_reversal" | "manual_adjustment" | "recalculation" | "initial_import" | "termination_closeout";
+            entry_type: "accrual" | "usage" | "usage_reversal" | "manual_adjustment" | "recalculation" | "initial_import" | "termination_closeout" | "initial_correction";
             /** Quantity */
             quantity: string;
             /**
@@ -802,6 +821,51 @@ export interface components {
             /** Balances */
             balances: components["schemas"]["LeaveTypeBalanceOut"][];
         };
+        /**
+         * EmployeeCardOut
+         * @description Одна карточка. `initial_balance` - действующий начальный остаток по основному виду: его
+         *     вводят заново при смене даты приёма (`FR-BAL-003/3`). `None` - его нет или спрашивающий не
+         *     вправе его вводить (`FR-BAL-003/5`).
+         */
+        EmployeeCardOut: {
+            /** Id */
+            id: number;
+            /** Full Name */
+            full_name: string;
+            /** Personnel Number */
+            personnel_number: string;
+            /** Department Id */
+            department_id: number | null;
+            /** Position */
+            position: string;
+            /**
+             * Hire Date
+             * Format: date
+             */
+            hire_date: string;
+            /** Manager Id */
+            manager_id: number | null;
+            /** Email */
+            email: string;
+            /** Work Schedule Type */
+            work_schedule_type: string;
+            /** Employment Status */
+            employment_status: string;
+            /** Termination Date */
+            termination_date: string | null;
+            /** Leave Category */
+            leave_category: string | null;
+            /**
+             * Auth Type
+             * @enum {string}
+             */
+            auth_type: "ldap" | "local";
+            /** Can Change Access */
+            can_change_access: boolean;
+            /** Can Deactivate */
+            can_deactivate: boolean;
+            initial_balance: components["schemas"]["InitialBalanceOut"] | null;
+        };
         /** EmployeeCreate */
         EmployeeCreate: {
             /** Full Name */
@@ -894,6 +958,7 @@ export interface components {
             can_change_access: boolean;
             /** Can Deactivate */
             can_deactivate: boolean;
+            initial_balance: components["schemas"]["InitialBalanceOut"] | null;
             /** Events After Termination */
             events_after_termination: number;
             /** Absences After Termination */
@@ -983,6 +1048,52 @@ export interface components {
             auth_type: "ldap" | "local";
             /** New Password */
             new_password?: string | null;
+            /** Initial Balance */
+            initial_balance?: number | string | null;
+        };
+        /**
+         * EmployeeUpdateOut
+         * @description Ответ правки. `balance_change` - остаток до и после; `None` - дата приёма не менялась.
+         */
+        EmployeeUpdateOut: {
+            /** Id */
+            id: number;
+            /** Full Name */
+            full_name: string;
+            /** Personnel Number */
+            personnel_number: string;
+            /** Department Id */
+            department_id: number | null;
+            /** Position */
+            position: string;
+            /**
+             * Hire Date
+             * Format: date
+             */
+            hire_date: string;
+            /** Manager Id */
+            manager_id: number | null;
+            /** Email */
+            email: string;
+            /** Work Schedule Type */
+            work_schedule_type: string;
+            /** Employment Status */
+            employment_status: string;
+            /** Termination Date */
+            termination_date: string | null;
+            /** Leave Category */
+            leave_category: string | null;
+            /**
+             * Auth Type
+             * @enum {string}
+             */
+            auth_type: "ldap" | "local";
+            /** Can Change Access */
+            can_change_access: boolean;
+            /** Can Deactivate */
+            can_deactivate: boolean;
+            initial_balance: components["schemas"]["InitialBalanceOut"] | null;
+            balance_change: components["schemas"]["BalanceChangeOut"] | null;
         };
         /** ErrorDetail */
         ErrorDetail: {
@@ -1020,6 +1131,20 @@ export interface components {
             errors: components["schemas"]["ImportRowError"][];
             /** Warning Rows */
             warning_rows: number[];
+        };
+        /**
+         * InitialBalanceOut
+         * @description Действующий начальный остаток по основному виду (`FR-BAL-003/3`): занесённый импортом с
+         *     учётом уточнений.
+         */
+        InitialBalanceOut: {
+            /**
+             * On Date
+             * Format: date
+             */
+            on_date: string;
+            /** Quantity */
+            quantity: string;
         };
         /** LdapSettingsIn */
         LdapSettingsIn: {
@@ -2226,7 +2351,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["EmployeeOut"];
+                    "application/json": components["schemas"]["EmployeeCardOut"];
                 };
             };
             /** @description Bad Request */
@@ -2353,7 +2478,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["EmployeeOut"];
+                    "application/json": components["schemas"]["EmployeeCardOut"];
                 };
             };
             /** @description Unauthorized */
@@ -2415,7 +2540,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["EmployeeOut"];
+                    "application/json": components["schemas"]["EmployeeUpdateOut"];
                 };
             };
             /** @description Bad Request */

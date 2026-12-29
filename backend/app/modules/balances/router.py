@@ -40,6 +40,7 @@ from app.modules.auth.rbac import get_current_account, require_roles
 from app.modules.auth.repository import SYSTEM_AUTHOR_LABEL, get_author_display_names
 from app.modules.balances.accrual import add_years, working_year_containing
 from app.modules.balances.service import (
+    BALANCE_EDITOR_ROLES,
     FORECAST_HORIZON_YEARS,
     MAIN_LEAVE_TYPE_CODE,
     BalanceEntryError,
@@ -73,7 +74,7 @@ router = APIRouter(
     prefix="/api/employees/{employee_id}/balances", tags=["balances"], responses=AUTH_RESPONSES
 )
 
-_require_balance_editor = require_roles("hr_admin")
+_require_balance_editor = require_roles(*BALANCE_EDITOR_ROLES)
 
 @router.get("", response_model=EmployeeBalancesOut, responses=error_responses(400, 404))
 async def get_employee_balances(
@@ -109,10 +110,12 @@ async def get_employee_balances(
     # признака прогноза и предела горизонта - они считаются по дате, на которую дан ответ. Дата
     # увольнения позже бизнес-дня остаётся прогнозом и перестаёт им быть, когда наступит.
     # ГРАНИЦА: событие с `entry_date` позже даты увольнения в замороженное состояние не входит
-    # (раздел 13 п. 44). Через API такое событие больше не создать: корректировку с такой датой
-    # `adjust_balance` отклоняет (`FR-BAL-004/2`, п. 45), начисление и отметка не идут дальше
-    # даты увольнения. Остаются только записанные ДО этого решения и вставленные в обход
-    # сервиса. «Уволенный» здесь - сотрудник с `termination_date`, как у начисления: дату и
+    # (раздел 13 п. 44). Корректировку с такой датой `adjust_balance` отклоняет (`FR-BAL-004/2`,
+    # п. 45), начисление и отметка не идут дальше даты увольнения. Через API такие события
+    # всё же появляются: увольнение задним числом оставляет позади себя начальный остаток,
+    # корректировки и шаги начисления, а смена даты приёма переносит начальный остаток его же
+    # днём (`FR-BAL-003/3`). О них, кроме шагов начисления, предупреждает `FR-EMP-004/11`.
+    # «Уволенный» здесь - сотрудник с `termination_date`, как у начисления: дату и
     # статус «уволен» ставит одна операция, `deactivate_employee`, и расхождения через API нет
     # (граница: между ними нет `CHECK`, прямая правка базы может его создать).
     termination = employee.termination_date

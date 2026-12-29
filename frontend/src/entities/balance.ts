@@ -6,6 +6,7 @@ export type EmployeeBalances = components["schemas"]["EmployeeBalancesOut"];
 export type LeaveTypeBalance = components["schemas"]["LeaveTypeBalanceOut"];
 export type BalanceEntry = components["schemas"]["BalanceEntryOut"];
 export type AbsenceAfterTermination = components["schemas"]["AbsenceAfterTermination"];
+export type BalanceChange = components["schemas"]["BalanceChangeOut"];
 export type AccrualYear = components["schemas"]["AccrualYearOut"];
 
 // ОДИН псевдоним `Unit` на фронтенде - из `leaveType.ts`: на бэкенде схема остатка берёт `Unit`
@@ -46,6 +47,7 @@ const ENTRY_TYPE_LABELS: Record<EntryType, string> = {
   manual_adjustment: "Корректировка HR",
   recalculation: "Пересчёт",
   initial_import: "Начальный остаток",
+  initial_correction: "Уточнение начального остатка",
   termination_closeout: "Фиксация при увольнении",
 };
 

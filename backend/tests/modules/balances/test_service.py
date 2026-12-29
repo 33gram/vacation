@@ -93,7 +93,7 @@ async def test_balance_is_the_sum_of_signed_events_of_different_types(db_session
 
 
 # Сценарий суммы: по одному событию КАЖДОГО типа модели. Знак - в самом
-# количестве, итог посчитан здесь явно: 28 - 5 + 2 - 1.5 + 3 + 10 + 0.
+# количестве, итог посчитан здесь явно: 28 - 5 + 2 - 1.5 + 3 + 10 - 4 + 0.
 _ALL_TYPES_SCENARIO = [
     ("accrual", "28.00"),
     ("usage", "-5.00"),
@@ -101,13 +101,14 @@ _ALL_TYPES_SCENARIO = [
     ("manual_adjustment", "-1.50"),
     ("recalculation", "3.00"),
     ("initial_import", "10.00"),
+    ("initial_correction", "-4.00"),
     ("termination_closeout", "0.00"),
 ]
-_ALL_TYPES_EXPECTED = Decimal("36.50")
+_ALL_TYPES_EXPECTED = Decimal("32.50")
 
 
 def test_the_sum_scenario_covers_every_entry_type_of_the_model() -> None:
-    """Перечень типов - из модели: восьмой тип без события в сценарии краснит
+    """Перечень типов - из модели: новый тип без события в сценарии краснит
     этот тест (PR #177 review, Б1), а не остаётся вне суммы."""
     assert {entry_type for entry_type, _ in _ALL_TYPES_SCENARIO} == set(LEAVE_BALANCE_ENTRY_TYPES)
     assert len(_ALL_TYPES_SCENARIO) == len(LEAVE_BALANCE_ENTRY_TYPES)

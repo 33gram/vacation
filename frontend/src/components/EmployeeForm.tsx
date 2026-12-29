@@ -2,13 +2,17 @@ import { Alert, Button, DatePicker, Form, Input, Radio, Select, Space } from "an
 import dayjs, { type Dayjs } from "dayjs";
 import { useState } from "react";
 
+import { formatDate } from "../app/format";
+import { formatQuantity } from "../entities/balance";
 import { AUTH_TYPE_LABELS } from "../entities/employee";
-import type { EmployeeOut } from "../entities/employee";
+import type { EmployeeCardOut, EmployeeOut } from "../entities/employee";
 import type { DepartmentOut } from "../entities/department";
 import type { EmployeeFormSubmitError } from "./employeeFormError";
 import { PasswordPolicyChecklist } from "./PasswordPolicyChecklist";
 
 const ACCESS_READ_ONLY_HINT = "Меняет системный администратор";
+// Как в файле импорта (`FR-EMP-003/6`): неотрицательное, запятая или точка, два знака после неё.
+const INITIAL_BALANCE_FORMAT = /^\d{1,5}([.,]\d{1,2})?$/;
 
 type AuthType = "ldap" | "local";
 type WorkScheduleType = "standard" | "shift";
@@ -21,6 +25,9 @@ export interface EmployeeFormValues {
   department_id: number;
   position: string;
   hire_date: string;
+  /** Начальный остаток, введённый заново вместе с новой датой приёма (`FR-BAL-003/3`); `null` -
+   * поля в форме не было. */
+  initial_balance: string | null;
   manager_id: number | null;
   email: string;
   work_schedule_type: WorkScheduleType;
@@ -39,6 +46,7 @@ interface FormInternalValues {
   department_id: number;
   position: string;
   hire_date: Dayjs;
+  initial_balance: string | undefined;
   manager_id: number | null | undefined;
   email: string;
   work_schedule_type: WorkScheduleType;
@@ -61,7 +69,7 @@ export function EmployeeForm({
   onSubmit,
 }: {
   mode: "create" | "edit";
-  initialValues?: EmployeeOut;
+  initialValues?: EmployeeCardOut;
   departments: DepartmentOut[];
   managerOptions: EmployeeOut[];
   onSubmit: (values: EmployeeFormValues) => Promise<EmployeeFormSubmitError | null>;
@@ -87,6 +95,15 @@ export function EmployeeForm({
   const accessReadOnly = mode === "edit" && initialValues?.can_change_access === false;
   const accessHint = accessReadOnly ? ACCESS_READ_ONLY_HINT : undefined;
 
+  // `FR-EMP-001/10`: дату и действующее значение присылает сервер, и только тому, кто вправе их
+  // вводить. Поле пустое: число вводят осознанно, даже прежнее.
+  const watchedHireDate = Form.useWatch("hire_date", form);
+  const initialBalance = mode === "edit" ? (initialValues?.initial_balance ?? null) : null;
+  const asksInitialBalance =
+    initialBalance !== null &&
+    !!watchedHireDate &&
+    watchedHireDate.format("YYYY-MM-DD") !== initialValues?.hire_date;
+
   const handleFinish = async (values: FormInternalValues) => {
     setGeneralError(null);
     setViolatedCodes(null);
@@ -100,6 +117,9 @@ export function EmployeeForm({
       department_id: values.department_id,
       position: values.position,
       hire_date: values.hire_date.format("YYYY-MM-DD"),
+      initial_balance: asksInitialBalance
+        ? (values.initial_balance?.trim().replace(",", ".") ?? null)
+        : null,
       manager_id: values.manager_id ?? null,
       email: values.email,
       work_schedule_type: values.work_schedule_type,
@@ -110,9 +130,16 @@ export function EmployeeForm({
     setSubmitting(false);
 
     if (error) {
-      if (error.fieldErrors.length > 0) {
+      // Карточку тем временем изменил кто-то другой: ошибка о поле, которого в форме нет, пропала бы.
+      const isHidden = (field: string) => field === "initial_balance" && !asksInitialBalance;
+      const hidden = error.fieldErrors.find(({ field }) => isHidden(field));
+      if (hidden) {
+        setGeneralError(hidden.message);
+      }
+      const shown = error.fieldErrors.filter(({ field }) => !isHidden(field));
+      if (shown.length > 0) {
         form.setFields(
-          error.fieldErrors.map((fieldErrorItem) => ({
+          shown.map((fieldErrorItem) => ({
             name: fieldErrorItem.field as keyof FormInternalValues,
             errors: [fieldErrorItem.message],
           })),
@@ -168,6 +195,25 @@ export function EmployeeForm({
       <Form.Item label="Дата приёма" name="hire_date" rules={[{ required: true }]}>
         <DatePicker format="DD.MM.YYYY" style={{ width: "100%" }} />
       </Form.Item>
+      {asksInitialBalance && (
+        <Form.Item
+          label={`Начальный остаток на ${formatDate(initialBalance.on_date)}`}
+          name="initial_balance"
+          preserve={false}
+          validateFirst
+          rules={[
+            { required: true, whitespace: true, message: "Введите начальный остаток" },
+            {
+              transform: (value: string) => value.trim(),
+              pattern: INITIAL_BALANCE_FORMAT,
+              message: "Нужно число не меньше нуля, не больше двух знаков после запятой и пяти до неё",
+            },
+          ]}
+          extra={`Сейчас: ${formatQuantity(initialBalance.quantity)}. Введите остаток на этот день, верный по новой дате приёма.`}
+        >
+          <Input inputMode="decimal" autoComplete="off" />
+        </Form.Item>
+      )}
       <Form.Item label="Руководитель" name="manager_id">
         <Select
           allowClear

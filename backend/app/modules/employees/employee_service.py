@@ -14,6 +14,8 @@ e-mail уже заняты первой, оборванной попыткой).
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,7 +30,13 @@ from app.modules.auth.repository import (
     emails_equal_to_service_logins,
     get_account_by_employee_id,
 )
-from app.modules.balances.service import recalculate_balance, record_termination_closeout
+from app.modules.balances.service import (
+    get_initial_balance,
+    get_main_balance,
+    has_manual_adjustments,
+    recalculate_balance,
+    record_termination_closeout,
+)
 from app.modules.business_rules.business_day import business_today, business_zone
 from app.modules.business_rules.service import PASSWORD_MIN_LENGTH, get_int
 from app.modules.employees.access_rights import (
@@ -41,6 +49,11 @@ from app.modules.employees.access_rights import (
     require_deactivation,
     require_local_admin_left,
 )
+from app.modules.employees.hire_date_change import (
+    balance_change_date,
+    check_initial_balance,
+    may_enter_initial_balance,
+)
 from app.modules.employees.unique_violations import (
     UniqueValueConflictError,
     email_conflict_message,
@@ -49,8 +62,10 @@ from app.modules.employees.unique_violations import (
     translate_unique_violation,
 )
 from app.modules.requests.before_hire import refuse_absences_before
+from app.schemas.balance import BalanceChangeOut, InitialBalanceOut
 from app.schemas.employee import (
     EmployeeCardFields,
+    EmployeeCardOut,
     EmployeeCreate,
     EmployeeDeactivate,
     EmployeeOut,
@@ -148,11 +163,11 @@ def _employee_out(employee: Employee, account: Account, viewer: Account) -> Empl
 
 async def to_employee_out(
     session: AsyncSession, employee: Employee, *, viewer: Account
-) -> EmployeeOut:
-    """`T-M1-52`: собирает `EmployeeOut`, включая `auth_type` — живёт на
+) -> EmployeeCardOut:
+    """`T-M1-52`: собирает карточку, включая `auth_type` — живёт на
     связанной `accounts` строке, не на `employee`, поэтому здесь отдельный
     запрос, а не голый `EmployeeOut.model_validate(employee)`, как раньше.
-    Роутер вызывает это для каждого ответа `EmployeeOut` (`get`/`post`/
+    Роутер вызывает это для каждого ответа с ОДНОЙ карточкой (`get`/`post`/
     `put`/`deactivate`) — в путях правки/деактивации `account` уже был
     прочитан сервисом раньше по той же причине (`_apply_auth_type_change`,
     проверка перед деактивацией), этот запрос там избыточен, но не
@@ -164,7 +179,16 @@ async def to_employee_out(
     account = await get_account_by_employee_id(session, employee.id)
     if account is None:
         raise EmployeeAccountMissingError(f"У сотрудника {employee.id} нет учётной записи")
-    return _employee_out(employee, account, viewer)
+    initial = (
+        await get_initial_balance(session, employee.id)
+        if may_enter_initial_balance(viewer)
+        else None
+    )
+    return EmployeeCardOut(
+        **_employee_out(employee, account, viewer).model_dump(),
+        initial_balance=initial
+        and InitialBalanceOut(on_date=initial.on_date, quantity=initial.quantity),
+    )
 
 
 async def to_employee_out_list(
@@ -381,13 +405,21 @@ async def _lock_account(session: AsyncSession, account: Account) -> None:
     await session.refresh(account, with_for_update={"key_share": True})
 
 
+@dataclass(frozen=True)
+class EmployeeEdit:
+    """Что дала правка карточки; `balance_change` - только при смене даты приёма."""
+
+    employee: Employee
+    balance_change: BalanceChangeOut | None
+
+
 async def update_employee(
     session: AsyncSession,
     employee_id: int,
     payload: EmployeeUpdate,
     *,
     actor: Account,
-) -> Employee:
+) -> EmployeeEdit:
     """Правка карточки. Если изменилось поле из `BALANCE_RECALCULATION_FIELDS`
     (дата приёма), в ТОЙ ЖЕ транзакции выполняется пересчёт остатка
     (`FR-BAL-003`, `T-M2-07`) от имени `actor`. Отказ пересчёта (`BalanceEntryError`)
@@ -398,6 +430,10 @@ async def update_employee(
 
     Дата приёма позже начала действующего отсутствия - `AbsencesBeforeHireError` (`FR-EMP-001/9`,
     `requests/before_hire.py`), до любой записи.
+
+    НАЧАЛЬНЫЙ ОСТАТОК (`FR-BAL-003/3`-`/5`): при смене даты приёма его вводят заново, правила - в
+    `check_initial_balance`, тоже до любой записи. Общий остаток «до» считается перед записью и сам
+    в журнал не пишет, «после» - по пересчитанному журналу (`/6`).
 
     Право менять способ входа, пароль и e-mail (`access_rights`) проверяется первым после «сотрудник
     найден», до любой записи. Замки: цепочка подчинения (если в запросе есть руководитель или вход
@@ -438,6 +474,7 @@ async def update_employee(
             "hire_date: Дата приёма не может быть позже даты увольнения "
             f"({employee.termination_date.strftime('%d.%m.%Y')})."
         )
+    await check_initial_balance(session, actor, employee, payload)
     # `FR-EMP-001/9`, раздел 13 п. 86: под замком сотрудника и тоже до любой записи.
     if payload.hire_date > employee.hire_date:
         await refuse_absences_before(
@@ -464,6 +501,16 @@ async def update_employee(
     await _require_email_free(session, payload.email, exclude_employee_id=employee.id)
     if payload.email != employee.email:  # прежнее совпадение не должно запереть карточку
         await _require_email_not_a_service_login(session, payload.email)
+    # Пояс читается один раз: и для «сегодня», и для даты карточки в барьере (PR #198).
+    zone = await business_zone(session)
+    today = await business_today(session, zone=zone)
+    hire_date_changes = payload.hire_date != employee.hire_date
+    shown_on = balance_change_date(employee, today)
+    balance_before = (
+        await get_main_balance(session, employee.id, as_of=shown_on, zone=zone)
+        if hire_date_changes
+        else None
+    )
     await _apply_auth_type_change(session, account, payload)
 
     previous = {name: getattr(employee, name) for name in BALANCE_RECALCULATION_FIELDS}
@@ -475,17 +522,25 @@ async def update_employee(
         if getattr(employee, name) != previous[name]
     }
     if changes:
-        # Пояс читается один раз: и для «сегодня», и для даты карточки в барьере (PR #198).
-        zone = await business_zone(session)
         await recalculate_balance(
             session,
             employee_id=employee.id,
             actor_account_id=actor_account_id,
             # Дата расчёта - БИЗНЕС-ДЕНЬ (пояс организации, `NFR-LOC-002`), как у чтения
             # остатка: даты шагов закрытия и догона зависят от неё (`T-M2-34`).
-            as_of=await business_today(session, zone=zone),
+            as_of=today,
             changes=changes,
             zone=zone,
+            initial_balance=payload.initial_balance,
+        )
+    balance_change = None
+    if balance_before is not None:
+        balance_change = BalanceChangeOut(
+            as_of=shown_on,
+            before=balance_before,
+            after=await get_main_balance(session, employee.id, as_of=shown_on, zone=zone),
+            has_initial_balance=await get_initial_balance(session, employee.id) is not None,
+            has_adjustments=await has_manual_adjustments(session, employee.id),
         )
 
     try:
@@ -498,7 +553,7 @@ async def update_employee(
 
     log_access_change(actor_account_id, account, access_fields)
     await session.refresh(employee)
-    return employee
+    return EmployeeEdit(employee=employee, balance_change=balance_change)
 
 
 async def _require_no_active_dependents(session: AsyncSession, employee: Employee) -> None:

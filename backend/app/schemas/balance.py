@@ -129,6 +129,25 @@ class EmployeeBalancesOut(BaseModel):
     balances: list[LeaveTypeBalanceOut]
 
 
+class InitialBalanceOut(BaseModel):
+    """Действующий начальный остаток по основному виду (`FR-BAL-003/3`): занесённый импортом с
+    учётом уточнений."""
+
+    on_date: datetime.date  # день, на который он занесён; уточнение его не меняет
+    quantity: Decimal
+
+
+class BalanceChangeOut(BaseModel):
+    """Общий остаток основного вида до и после смены даты приёма (`FR-BAL-003/6`)."""
+
+    as_of: datetime.date  # бизнес-день, у уволенного - дата увольнения
+    before: Decimal
+    after: Decimal
+    # Есть ли то, что HR ставил под прежнюю дату приёма: Система просит это проверить.
+    has_initial_balance: bool
+    has_adjustments: bool
+
+
 class BalanceAdjustRequest(BaseModel):
     """Ручная корректировка (`FR-BAL-004`). `reason` - обязательное поле схемы;
     пустая строка и одни пробелы отклоняются сервисом. Рабочий год клиент не

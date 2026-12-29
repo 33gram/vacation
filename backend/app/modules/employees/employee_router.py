@@ -40,17 +40,20 @@ from app.modules.employees.access_rights import (
     DeactivationForbiddenError,
     LastSystemAdminError,
 )
+from app.modules.employees.hire_date_change import InitialBalanceForbiddenError
 from app.modules.employees.import_parsing import ImportFileError, parse_import_file
 from app.modules.employees.import_service import import_employees
 from app.modules.employees.unique_violations import UniqueValueConflictError
 from app.modules.requests.after_termination import absences_after_termination
 from app.modules.requests.before_hire import AbsencesBeforeHireError
 from app.schemas.employee import (
+    EmployeeCardOut,
     EmployeeCreate,
     EmployeeDeactivate,
     EmployeeDeactivateOut,
     EmployeeOut,
     EmployeeUpdate,
+    EmployeeUpdateOut,
     ImportRowError,
     ImportSummary,
 )
@@ -78,7 +81,7 @@ async def get_employees(
 
 @router.post(
     "",
-    response_model=EmployeeOut,
+    response_model=EmployeeCardOut,
     status_code=status.HTTP_201_CREATED,
     responses=error_responses(400, 409),
 )
@@ -86,7 +89,7 @@ async def create_employee(
     payload: EmployeeCreate,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(_require_employee_admin),
-) -> EmployeeOut:
+) -> EmployeeCardOut:
     # PR #143 review, коммит 1: WeakPasswordError из create_employee (не
     # только ValueError) ловится сеткой уровня приложения (`main.py`),
     # не локально — см. ту же правку в auth/router.change_password.
@@ -143,12 +146,12 @@ async def import_employees_endpoint(
     )
 
 
-@router.get("/{employee_id}", response_model=EmployeeOut, responses=error_responses(404))
+@router.get("/{employee_id}", response_model=EmployeeCardOut, responses=error_responses(404))
 async def get_employee(
     employee_id: DbId,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(get_current_account),
-) -> EmployeeOut:
+) -> EmployeeCardOut:
     employee = await employee_service.get_employee(session, employee_id)
     if employee is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сотрудник не найден")
@@ -161,7 +164,7 @@ async def get_employee(
 
 @router.put(
     "/{employee_id}",
-    response_model=EmployeeOut,
+    response_model=EmployeeUpdateOut,
     responses=error_responses(400, 404, 409),
 )
 async def update_employee(
@@ -169,19 +172,19 @@ async def update_employee(
     payload: EmployeeUpdate,
     session: AsyncSession = Depends(get_db_session),
     account: Account = Depends(_require_employee_admin),
-) -> EmployeeOut:
+) -> EmployeeUpdateOut:
     # PR #143 review, коммит 1: WeakPasswordError из update_employee
     # (путь `_apply_auth_type_change`, T-M1-34/T-M1-38) ловится сеткой
     # уровня приложения (`main.py`), не локально — проверено прогоном
     # (`test_main_exception_handlers.py`), что это не оставляет
     # частично применённых изменений в БД, см. тело коммита.
     try:
-        employee = await employee_service.update_employee(
+        edit = await employee_service.update_employee(
             session, employee_id, payload, actor=account
         )
     except employee_service.EmployeeNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
-    except AccessChangeForbiddenError as exc:
+    except (AccessChangeForbiddenError, InitialBalanceForbiddenError) as exc:
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
     except (
         AbsencesBeforeHireError,
@@ -195,7 +198,8 @@ async def update_employee(
     except (ValueError, BalanceEntryError) as exc:
         # 400: запрос недопустим сам по себе (бизнес-правило, не связанное с записями).
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    return await employee_service.to_employee_out(session, employee, viewer=account)
+    card = await employee_service.to_employee_out(session, edit.employee, viewer=account)
+    return EmployeeUpdateOut(**card.model_dump(), balance_change=edit.balance_change)
 
 
 @router.post(

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.modules.auth.password_policy import MAX_PASSWORD_LENGTH_CHARS
-from app.schemas.balance import AbsenceAfterTermination
+from app.schemas.balance import AbsenceAfterTermination, BalanceChangeOut, InitialBalanceOut
 from app.schemas.types import DbId, SafeSecret, SafeText
 
 WorkScheduleType = Literal["standard", "shift"]
@@ -46,7 +47,21 @@ class EmployeeOut(BaseModel):
     can_deactivate: bool
 
 
-class EmployeeDeactivateOut(EmployeeOut):
+class EmployeeCardOut(EmployeeOut):
+    """Одна карточка. `initial_balance` - действующий начальный остаток по основному виду: его
+    вводят заново при смене даты приёма (`FR-BAL-003/3`). `None` - его нет или спрашивающий не
+    вправе его вводить (`FR-BAL-003/5`)."""
+
+    initial_balance: InitialBalanceOut | None
+
+
+class EmployeeUpdateOut(EmployeeCardOut):
+    """Ответ правки. `balance_change` - остаток до и после; `None` - дата приёма не менялась."""
+
+    balance_change: BalanceChangeOut | None
+
+
+class EmployeeDeactivateOut(EmployeeCardOut):
     """Ответ деактивации: карточка и предупреждение `FR-EMP-004/11` - сколько событий журнала
     остатка (кроме автоматического начисления) датировано позже даты увольнения и в остаток на
     неё не входит (`T-M1-37`, раздел 13 п. 46); 0 - таких нет - и согласованные отсутствия,
@@ -143,6 +158,9 @@ class EmployeeUpdate(EmployeeCardFields):
     # SecretStr — см. `EmployeeCreate.initial_password`; принимается
     # только при переходе с `ldap` на `local` (проверяет сервис).
     new_password: SafeSecret | None = Field(default=None, max_length=MAX_PASSWORD_LENGTH_CHARS)
+    # Начальный остаток, введённый заново при смене даты приёма (`FR-BAL-003/3`).
+    # Значения - как у импорта (`FR-EMP-003/6`), ноль допустим.
+    initial_balance: Decimal | None = Field(default=None, ge=0, max_digits=7, decimal_places=2)
 
     @model_validator(mode="after")
     def _validate_new_password(self) -> EmployeeUpdate:

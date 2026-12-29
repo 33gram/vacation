@@ -22,11 +22,12 @@ class AbsencesBeforeHireError(Exception):
 
 
 async def refuse_absences_before(
-    session: AsyncSession, employee_id: int, hire_date: datetime.date, *, name_types: bool
+    session: AsyncSession, employee_id: int, hire_date: datetime.date, *, terminated: bool
 ) -> None:
     """Отказ, если отсутствие любого вида, согласованное или на согласовании, начинается раньше
-    `hire_date`; начало в этот день не мешает. `name_types` - называть ли вид: «больничный» -
-    сведения о здоровье (`NFR-SEC-002`), решает вызывающий по роли.
+    `hire_date`; начало в этот день не мешает. Вид назван всем, кто правит карточку: видеть
+    его они вправе (`NFR-SEC-002`, раздел 13 п. 59). `terminated` - сотрудник уволен: отпуск ему
+    заново не подать, поэтому отказ добавляет, куда деть использованные дни.
 
     Вызывающий держит замок строки сотрудника (его же берут подача и перенос), иначе одновременную
     подачу проверка не увидела бы."""
@@ -46,11 +47,17 @@ async def refuse_absences_before(
     if not rows:
         return
     listed = ", ".join(
-        (f"«{name}» " if name_types else "") + f"{start:%d.%m.%Y} - {end:%d.%m.%Y}"
-        for name, start, end in rows
+        f"«{name}» {start:%d.%m.%Y} - {end:%d.%m.%Y}" for name, start, end in rows
+    )
+    used_days = (
+        "Сотрудник уволен, подать отпуск заново нельзя: дни, использованные с "
+        f"{hire_date:%d.%m.%Y}, после отмены внесите корректировкой остатка. "
+        if terminated
+        else ""
     )
     raise AbsencesBeforeHireError(
         f"hire_date: Дату приёма изменить нельзя: раньше {hire_date:%d.%m.%Y} начинаются "
         f"отсутствия сотрудника: {listed}. Сначала отмените согласованные и отзовите или отклоните "
-        "те, что на согласовании. Карточка не изменена."
+        "те, что на согласовании. Отмену ещё нужно согласовать: до этого отсутствие действует. "
+        f"{used_days}Карточка не изменена."
     )

@@ -137,8 +137,8 @@ async def test_an_absence_before_the_new_hire_date_is_a_409_and_changes_nothing(
     assert response.json()["detail"] == (
         "hire_date: Дату приёма изменить нельзя: раньше 10.12.2026 начинаются отсутствия "
         "сотрудника: «Основной оплачиваемый отпуск» 01.12.2026 - 14.12.2026. Сначала "
-        "отмените согласованные и отзовите или отклоните те, что на согласовании. Карточка не "
-        "изменена."
+        "отмените согласованные и отзовите или отклоните те, что на согласовании. Отмену ещё "
+        "нужно согласовать: до этого отсутствие действует. Карточка не изменена."
     )
     # Проверка стоит до любой записи: и до отката в сессии нет ничего нового.
     assert await card.state() == before
@@ -179,19 +179,35 @@ async def test_an_unchanged_or_an_earlier_hire_date_is_not_checked(card, hired) 
     assert (employee.hire_date, employee.position) == (hired, "Другая должность")
 
 
-async def test_every_absence_is_named_and_the_kind_only_to_the_hr(card) -> None:
-    """`FR-EMP-001/9`, `NFR-SEC-002`: `system_admin` карточку правит, но вид отсутствия
-    («Больничный» - сведения о здоровье) из отказа не узнаёт."""
+async def test_a_dismissed_employee_is_told_about_the_used_days(card) -> None:
+    """`FR-EMP-001/9`: отпуск уволенному заново не подать, поэтому отказ называет корректировку.
+    Точный текст для работающего, без неё, - в тесте выше."""
+    await _approved(card.case)
+    await card.case.fire(D(2026, 12, 12))
+
+    response = await card.put(LATER)
+
+    assert response.status_code == 409
+    assert response.json()["detail"].endswith(
+        " Отмену ещё нужно согласовать: до этого отсутствие действует. Сотрудник уволен, подать "
+        "отпуск заново нельзя: дни, использованные с 10.12.2026, после отмены внесите "
+        "корректировкой остатка. Карточка не изменена."
+    )
+
+
+@pytest.mark.parametrize("role", ["hr_admin", "system_admin"])
+async def test_every_absence_is_named_with_its_kind_to_anyone_who_edits_the_card(
+    card, role
+) -> None:
+    """`FR-EMP-001/9`, `NFR-SEC-002`, п. 59: вид отсутствия видят обе роли."""
     await _approved(card.case)
     main = card.case.kind
     card.case.kind = sick = await kind_by_code(card.session, "sick")
     await card.case.submit(start=D(2026, 11, 17), end_date=D(2026, 11, 18))
-    system = await make_account(card.session, login="hire-system-admin", role="system_admin")
+    actor = await make_account(card.session, login=f"hire-{role}", role=role)
 
-    to_hr = (await card.put(LATER)).json()["detail"]
-    to_system = (await card.put(LATER, actor=system)).json()["detail"]
+    detail = (await card.put(LATER, actor=actor)).json()["detail"]
 
-    dates = ("17.11.2026 - 18.11.2026", "01.12.2026 - 14.12.2026")
-    assert f": «{sick.name}» {dates[0]}, «{main.name}» {dates[1]}. " in to_hr
-    assert f": {dates[0]}, {dates[1]}. " in to_system
-    assert sick.name not in to_system and main.name not in to_system and "«" not in to_system
+    assert (
+        f": «{sick.name}» 17.11.2026 - 18.11.2026, «{main.name}» 01.12.2026 - 14.12.2026. "
+    ) in detail

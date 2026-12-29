@@ -27,7 +27,8 @@ from app.modules.balances.service import (
     get_working_year,
 )
 from app.modules.employees.employee_service import deactivate_employee, update_employee
-from app.modules.requests.service import LeaveRequestError
+from app.modules.requests.before_hire import AbsencesBeforeHireError
+from app.modules.requests.service import LeaveRequestError, LeaveRequestStateError
 from app.modules.requests.transfer import (
     TransferDeadlineNotConfirmedError,
     create_transfer_request,
@@ -302,6 +303,34 @@ async def test_the_journal_goes_on_after_a_new_hire_date(person, monkeypatch, mo
         await person.move(HIRED)
 
     await person.check(today, [D(2026, 1, 5), D(2026, 6, 1), D(2026, 11, 16)])
+
+
+async def test_the_advice_to_a_dismissed_employee_leads_to_the_right_balance(
+    person, monkeypatch
+) -> None:
+    """`FR-EMP-001/9` (`PR #222 review`, С5): отпуск 02.02 - 15.02.2026, увольнение 01.11.2026,
+    верная дата приёма 09.02.2026. Пока отмена не согласована, отказ прежний; после неё остаток
+    21,00, а семь использованных дней (09.02 - 15.02) вносит корректировка: 14,00."""
+    _clock(monkeypatch, D(2026, 1, 20))
+    leave = await person.case.leave(14, D(2026, 2, 2))
+    _clock(monkeypatch, TODAY)
+    last_day, hired = D(2026, 11, 1), D(2026, 2, 9)
+    await person.fire(last_day)
+    advice = "использованные с 09.02.2026, после отмены внесите корректировкой"
+    with pytest.raises(AbsencesBeforeHireError, match=advice):
+        await person.move(hired)
+    cancellation = await person.case.cancel(leave)
+    with pytest.raises(AbsencesBeforeHireError, match="до этого отсутствие действует"):
+        await person.move(hired)
+
+    await person.case.approve(cancellation)
+    await person.move(hired)
+    assert await person.case.total(last_day) == 21
+    with pytest.raises(LeaveRequestStateError, match="Сотрудник уволен"):
+        await person.case.submit(7, hired)
+
+    await person.adjust(-7, last_day)
+    assert await person.case.total(last_day) == 14
 
 
 async def test_a_transferred_leave_is_transferred_again_after_a_new_hire_date(person) -> None:

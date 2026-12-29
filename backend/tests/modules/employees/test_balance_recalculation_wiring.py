@@ -8,13 +8,14 @@
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import select, text
 
 from app.models.employee import Employee
 from app.models.leave_balance_entry import ACCRUAL, RECALCULATION, LeaveBalanceEntry
-from app.modules.balances.service import accrue_leave, adjust_balance
+from app.modules.balances.service import accrue_leave, import_initial_balance
 from app.modules.business_rules import business_day
 from app.modules.employees import employee_service
 from tests.business_day import seeded_business_today
@@ -154,45 +155,41 @@ async def test_fr_bal_003_an_employee_without_accrual_events_gets_nothing_writte
     assert await _events(db_session, employee.id) == []
 
 
-async def test_fr_bal_003_a_refusal_of_the_recalculation_is_a_409_and_writes_no_event(
-    db_session, api_client, monkeypatch
+async def test_fr_bal_003_3_an_initial_balance_of_a_vanishing_year_is_a_409_and_changes_nothing(
+    db_session, api_client
 ) -> None:
     ctx, employee, admin, department = await _setup(db_session)
     await _accrue_now(db_session, ctx)
-    await adjust_balance(
+    await import_initial_balance(
         db_session,
         employee_id=employee.id,
         leave_type_id=ctx.leave_type_id,
-        working_year_start=HIRED,
-        working_year_end=HIRED.replace(year=HIRED.year + 1),
-        quantity=3,
-        reason="Перенос",
+        quantity=Decimal(4),
         actor_account_id=admin.id,
         entry_date=TODAY,
     )
-    before = len(await _events(db_session, employee.id))
-    commits = _count_commits(db_session, monkeypatch)
+    before = [e.id for e in await _events(db_session, employee.id)]
+    position, new_hire = employee.position, HIRED + datetime.timedelta(days=10)
+    payload = _payload(
+        employee, department.id, hire_date=new_hire.isoformat(), position="Другая должность"
+    )
+    headers = bearer_header(admin)
+    await db_session.commit()
 
     response = await api_client.put(
-        f"/api/employees/{employee.id}",
-        json=_payload(
-            employee,
-            department.id,
-            hire_date=(HIRED + datetime.timedelta(days=10)).isoformat(),
-        ),
-        headers=bearer_header(admin),
+        f"/api/employees/{employee.id}", json=payload, headers=headers
     )
 
-    # Конфликт с уже записанными событиями - 409 (правило кодов отказа, `CLAUDE.md`).
+    # Конфликт с уже записанными событиями - 409 с префиксом поля (`CLAUDE.md` «Соглашения»).
     assert response.status_code == 409
-    assert "корректировка 3.00" in response.json()["detail"]
-    assert len(await _events(db_session, employee.id)) == before
-    # Узкое утверждение, которое тест МОЖЕТ проверить: `commit` не вызывался. Что
-    # правка карточки не сохраняется, обеспечивает закрытие сессии без фиксации
-    # в `get_db_session`; здесь сессия общая (`api_client` подменяет её на
-    # `db_session`), и в памяти новая дата уже стоит, поэтому откат в БД тестом
-    # этой обвязки не показать.
-    assert commits == []
+    detail = response.json()["detail"]
+    assert detail.startswith("hire_date: ") and "начальный остаток 4.00" in detail
+    # Сессия теста общая с приложением; откат возвращает её к последнему `commit`, как закрытие
+    # сессии в `get_db_session`: остаётся только то, что запрос закоммитил бы.
+    await db_session.rollback()
+    await db_session.refresh(employee)
+    assert (employee.hire_date, employee.position) == (HIRED, position)
+    assert [e.id for e in await _events(db_session, employee.id)] == before
 
 
 async def test_fr_bal_003_a_successful_edit_does_commit(

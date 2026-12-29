@@ -881,8 +881,20 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
   });
 });
 
-describe("a hire date after the termination date (FR-EMP-004/3, PR #207 review)", () => {
-  it("shows the server's refusal under the hire date field without the machine-readable prefix", async () => {
+describe("a refused hire date (FR-EMP-004/3, FR-BAL-003/3, FR-EMP-001/9)", () => {
+  it.each([
+    [400, "Дата приёма не может быть позже даты увольнения (15.06.2026)."],
+    // `FR-BAL-003/3`: текст с точкой с запятой и двоеточиями виден целиком.
+    [
+      409,
+      "Дату приёма изменить нельзя: она сдвинет рабочие годы сотрудника, а к прежнему году отнесён остаток, который Система переносить не умеет: начальный остаток 4.00 от 02.03.2026 (рабочий год с 01.01.2026); начальный остаток 2.00 от 03.03.2026 (рабочий год с 01.01.2026). Карточка не изменена.",
+    ],
+    // `FR-EMP-001/9`: названы все отсутствия.
+    [
+      409,
+      "Дату приёма изменить нельзя: раньше 10.12.2026 начинаются отсутствия сотрудника: «Больничный» 17.11.2026 - 18.11.2026, «Основной оплачиваемый отпуск» 01.12.2026 - 14.12.2026. Сначала отмените согласованные и отзовите или отклоните те, что на согласовании. Отмену ещё нужно согласовать: до этого отсутствие действует. Сотрудник уволен, подать отпуск заново нельзя: дни, использованные с 10.12.2026, после отмены внесите корректировкой остатка. Карточка не изменена.",
+    ],
+  ])("shows the server's refusal %i in full under the hire date field without the machine-readable prefix", async (status, message) => {
     const terminated = {
       ...EMPLOYEE,
       employment_status: "terminated",
@@ -906,10 +918,7 @@ describe("a hire date after the termination date (FR-EMP-004/3, PR #207 review)"
         return { status: 400, body: { detail: "as_of: нет данных" } };
       }
       if (method === "PUT" && pathname === "/api/employees/2") {
-        return {
-          status: 400,
-          body: { detail: "hire_date: Дата приёма не может быть позже даты увольнения (15.06.2026)." },
-        };
+        return { status, body: { detail: `hire_date: ${message}` } };
       }
       return null;
     });
@@ -920,9 +929,7 @@ describe("a hire date after the termination date (FR-EMP-004/3, PR #207 review)"
     await user.click(screen.getByRole("button", { name: "Редактировать" }));
     await user.click(await screen.findByRole("button", { name: "Сохранить" }));
 
-    expect(
-      await screen.findByText("Дата приёма не может быть позже даты увольнения (15.06.2026)."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(message)).toBeInTheDocument();
     expect(screen.queryByText(/hire_date:/)).not.toBeInTheDocument();
   });
 });

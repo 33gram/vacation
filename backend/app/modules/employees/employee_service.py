@@ -48,6 +48,7 @@ from app.modules.employees.unique_violations import (
     personnel_number_conflict_message,
     translate_unique_violation,
 )
+from app.modules.requests.before_hire import refuse_absences_before
 from app.schemas.employee import (
     EmployeeCardFields,
     EmployeeCreate,
@@ -389,12 +390,14 @@ async def update_employee(
 ) -> Employee:
     """Правка карточки. Если изменилось поле из `BALANCE_RECALCULATION_FIELDS`
     (дата приёма), в ТОЙ ЖЕ транзакции выполняется пересчёт остатка
-    (`FR-BAL-003`, `T-M2-07`) от имени `actor`; отказ пересчёта
-    (`BalanceEntryError`) уходит вызывающему, и `commit` не вызывается (проверено
-    тестом); что правка карточки при этом не сохраняется, обеспечивает закрытие
-    сессии без фиксации в `get_db_session` - в тестах сессия общая, там это не
-    проверяется. К журналу
-    остатка модуль обращается только через функции `balances`.
+    (`FR-BAL-003`, `T-M2-07`) от имени `actor`. Отказ пересчёта (`BalanceEntryError`)
+    уходит вызывающему без `commit`; правку карточки отбрасывает закрытие сессии в
+    `get_db_session`. В тестах сессия общая, поэтому там его заменяет `rollback`, после которого
+    карточка и журнал прежние. К журналу остатка модуль обращается только через функции
+    `balances`.
+
+    Дата приёма позже начала действующего отсутствия - `AbsencesBeforeHireError` (`FR-EMP-001/9`,
+    `requests/before_hire.py`), до любой записи.
 
     Право менять способ входа, пароль и e-mail (`access_rights`) проверяется первым после «сотрудник
     найден», до любой записи. Замки: цепочка подчинения (если в запросе есть руководитель или вход
@@ -434,6 +437,14 @@ async def update_employee(
         raise ValueError(
             "hire_date: Дата приёма не может быть позже даты увольнения "
             f"({employee.termination_date.strftime('%d.%m.%Y')})."
+        )
+    # `FR-EMP-001/9`, раздел 13 п. 86: под замком сотрудника и тоже до любой записи.
+    if payload.hire_date > employee.hire_date:
+        await refuse_absences_before(
+            session,
+            employee.id,
+            payload.hire_date,
+            terminated=employee.employment_status == "terminated",
         )
 
     await _require_department_reference(session, payload.department_id)

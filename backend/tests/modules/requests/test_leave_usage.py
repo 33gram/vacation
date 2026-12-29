@@ -12,7 +12,7 @@ import random
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import event, func, select
+from sqlalchemy import event, select
 
 from app.models.account import Account
 from app.models.approval_step import ApprovalStep
@@ -20,7 +20,6 @@ from app.models.employee import Employee
 from app.models.leave_balance_entry import USAGE, USAGE_REVERSAL, LeaveBalanceEntry
 from app.models.leave_request import LeaveRequest
 from app.modules.balances.service import (
-    BalanceConflictError,
     accrue_before_read,
     adjust_balance,
     count_entries_after_date,
@@ -30,7 +29,6 @@ from app.modules.balances.service import (
     get_total_balance,
     import_initial_balance,
     list_entries,
-    recalculate_balance,
     record_usage,
 )
 from app.modules.business_rules import business_day
@@ -820,44 +818,6 @@ async def test_a_dismissed_employee_is_not_charged_in_a_year_they_did_not_have(
     await case.approve(request)
 
     assert await case.charged(request) == {2026: -30}
-
-
-# --- смена даты приёма ----------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("cancelled", [False, True])
-async def test_a_new_hire_date_is_refused_while_the_journal_has_a_usage(
-    db_session, cancelled
-) -> None:
-    """`FR-BAL-003`, граница до `T-M3-36`: отпуск согласован - дата приёма не меняется, и отмена
-    отпуска не помогает. Текст называет запись словами."""
-    await load_calendar(db_session)
-    case = await _case(db_session, await kind_by_code(db_session, "annual_paid"))
-    employee = await db_session.get_one(Employee, case.ctx.employee_id)
-    employee.hire_date = D(2026, 1, 1)
-    employee.created_at = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-    request = await case.leave(14)
-    if cancelled:
-        await case.approve(await case.cancel(request))
-    employee.hire_date = D(2026, 1, 12)
-    await db_session.flush()
-    count = select(func.count()).select_from(LeaveBalanceEntry)
-    before = await db_session.scalar(count)
-
-    with pytest.raises(BalanceConflictError) as refusal:
-        await recalculate_balance(
-            db_session,
-            employee_id=employee.id,
-            actor_account_id=case.ctx.hr_account_id,
-            as_of=TODAY,
-            changes={"hire_date": (D(2026, 1, 1), D(2026, 1, 12))},
-        )
-
-    text = str(refusal.value)
-    assert "списание по заявке -14.00 от 16.11.2026 (рабочий год с 01.01.2026)" in text
-    assert ("возврат дней по заявке 14.00 от 16.11.2026" in text) is cancelled
-    assert "отмена отпуска их не убирает" in text and "Карточка не изменена" in text
-    assert await db_session.scalar(count) == before
 
 
 # --- инвариант ------------------------------------------------------------------------------------

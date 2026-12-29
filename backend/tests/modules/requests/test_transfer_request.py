@@ -518,23 +518,21 @@ async def test_the_deadline_is_the_parameter_not_a_number_in_the_code(db_session
     assert await usage_deadline(db_session, original) == D(2028, 6, 30)
 
 
-async def test_a_leave_before_the_hire_date_has_no_working_year_and_is_refused(db_session) -> None:
+async def test_a_leave_before_the_hire_date_has_the_deadline_of_the_first_working_year(
+    db_session,
+) -> None:
+    """П. 56: заявка раньше даты приёма (дату исправили в обход проверки п. 86) переносится, год
+    берётся по дате приёма."""
     ctx = await make_ctx(db_session)
-    await load_calendar(db_session)
+    await load_calendar(db_session, (2027, 2028, 2029))
     employee = await db_session.get_one(Employee, ctx.employee_id)
-    employee.hire_date = D(2027, 4, 1)  # дату приёма поправили после согласования
+    employee.hire_date = D(2027, 4, 1)
     original = await _leave(db_session, ctx, "annual_paid")
-    # отказ из-за данных, а не из-за срока: подтверждение его не снимает (`plan.md` §4 v1.52)
-    for confirmed in (False, True):
-        await _refused(
-            db_session,
-            ctx,
-            original,
-            D(2027, 6, 1),
-            quantity=7,
-            confirm_deadline_overrun=confirmed,
-            match="Рабочий год .* не определён.*дату приёма в карточке сотрудника .*к HR",
-        )
+
+    with pytest.raises(TransferDeadlineNotConfirmedError) as excinfo:
+        await _transfer(db_session, ctx, original, D(2029, 3, 26), D(2029, 4, 1))
+    assert excinfo.value.last_day == D(2029, 3, 31)
+    assert (await _transfer(db_session, ctx, original, D(2027, 6, 1), quantity=7)).request.id
 
 
 async def test_a_deadline_beyond_the_last_date_is_no_overflow(db_session) -> None:

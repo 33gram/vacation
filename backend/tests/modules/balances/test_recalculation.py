@@ -21,18 +21,21 @@ from app.models.leave_balance_entry import (
     INITIAL_IMPORT,
     RECALCULATION,
     USAGE,
+    USAGE_REVERSAL,
     LeaveBalanceEntry,
 )
 from app.modules.balances import service
 from app.modules.balances.service import (
     ALREADY_ACCRUED_ENTRY_TYPES,
     AccrualClosedError,
+    BalanceConflictError,
     BalanceEntryError,
     LeaveTypeNotSeededError,
     accrue_all_working_years,
     accrue_leave,
     adjust_balance,
     get_balance,
+    get_total_balance,
     recalculate_balance,
 )
 from tests.modules.balances.helpers import Context, make_context
@@ -207,9 +210,7 @@ async def test_fr_bal_003_an_employee_without_events_gets_nothing_written(db_ses
     assert await _events(db_session, ctx) == []
 
 
-async def test_fr_bal_003_a_vanishing_year_with_a_manual_adjustment_is_refused_and_nothing_written(
-    db_session,
-) -> None:
+async def test_fr_bal_003_2_a_manual_adjustment_stays_in_the_vanished_year(db_session) -> None:
     ctx = await _hired(db_session, D(2026, 3, 10))
     await _accrue(db_session, ctx, AS_OF)
     await adjust_balance(
@@ -224,12 +225,13 @@ async def test_fr_bal_003_a_vanishing_year_with_a_manual_adjustment_is_refused_a
         entry_date=D(2026, 5, 1),
     )
     await _set_hire(db_session, ctx, D(2026, 3, 20))
-    before = len(await _events(db_session, ctx))
 
-    with pytest.raises(BalanceEntryError, match="корректировка"):
-        await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
+    result = await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
 
-    assert len(await _events(db_session, ctx)) == before
+    # Закрыто начисленное, а не остаток: корректировка пережила закрытие.
+    accrued = sum(result.catch_up.accrued.values())
+    assert await _balance(db_session, ctx, D(2026, 3, 10)) == 3
+    assert await get_total_balance(db_session, ctx.employee_id, ctx.leave_type_id) == accrued + 3
 
 
 async def test_fr_bal_003_a_vanishing_year_with_an_initial_import_is_refused(db_session) -> None:
@@ -240,7 +242,33 @@ async def test_fr_bal_003_a_vanishing_year_with_an_initial_import_is_refused(db_
     await _set_hire(db_session, ctx, D(2026, 3, 20))
     before = len(await _events(db_session, ctx))
 
-    with pytest.raises(BalanceEntryError, match="начальный остаток"):
+    with pytest.raises(BalanceConflictError) as refusal:
+        await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
+
+    text = str(refusal.value)
+    assert text.startswith("hire_date: Дату приёма изменить нельзя")
+    assert "начальный остаток 4.00 от " in text and "(рабочий год с 10.03.2026)" in text
+    assert "списан" not in text and "отпуска" not in text
+    assert len(await _events(db_session, ctx)) == before
+
+
+async def test_fr_bal_003_3_an_event_of_an_unknown_type_is_refused(db_session) -> None:
+    """Разрешённые типы перечислены: о новом типе сначала решают, молча он не проходит."""
+    ctx = await _hired(db_session, D(2026, 3, 10))
+    await _accrue(db_session, ctx, AS_OF)
+    await db_session.execute(
+        text(
+            "ALTER TABLE leave_balance_entries DROP CONSTRAINT ck_leave_balance_entries_entry_type"
+        )
+    )  # DDL откатится вместе с транзакцией теста
+    event = _import_event(ctx, D(2026, 3, 10), Decimal("4"))
+    event.entry_type = "carry_over"
+    db_session.add(event)
+    await db_session.flush()
+    await _set_hire(db_session, ctx, D(2026, 3, 20))
+    before = len(await _events(db_session, ctx))
+
+    with pytest.raises(BalanceConflictError, match="carry_over 4 от"):
         await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
 
     assert len(await _events(db_session, ctx)) == before
@@ -635,8 +663,12 @@ async def test_fr_bal_003_every_event_born_of_a_recalculation_has_author_and_rea
 # --- состав событий и сдвиги --------------------------------------------------
 
 
-async def test_fr_bal_003_a_vanishing_year_with_a_usage_event_is_refused(db_session) -> None:
-    # Правило - «любое, кроме accrual/recalculation»; проверено не только на двух типах.
+@pytest.mark.parametrize(
+    ("entry_type", "quantity"), [(USAGE, Decimal("-2")), (USAGE_REVERSAL, Decimal("2"))]
+)
+async def test_fr_bal_003_2_a_usage_and_a_reversal_stay_in_the_vanished_year(
+    db_session, entry_type, quantity
+) -> None:
     ctx = await _hired(db_session, D(2026, 3, 10))
     await _accrue(db_session, ctx, AS_OF)
     db_session.add(
@@ -645,20 +677,20 @@ async def test_fr_bal_003_a_vanishing_year_with_a_usage_event_is_refused(db_sess
             leave_type_id=ctx.leave_type_id,
             working_year_start=D(2026, 3, 10),
             working_year_end=D(2027, 3, 10),
-            entry_type=USAGE,
-            quantity=Decimal("-2"),
+            entry_type=entry_type,
+            quantity=quantity,
             entry_date=D(2026, 6, 1),
             leave_request_id=ctx.request_id,
         )
     )
     await db_session.flush()
     await _set_hire(db_session, ctx, D(2026, 3, 20))
-    before = len(await _events(db_session, ctx))
 
-    with pytest.raises(BalanceEntryError, match="списание по заявке -2.00 от 01.06.2026"):
-        await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
+    await _recalculate(db_session, ctx, D(2026, 3, 10), D(2026, 3, 20))
 
-    assert len(await _events(db_session, ctx)) == before
+    assert await _balance(db_session, ctx, D(2026, 3, 10)) == quantity
+    kept = [e for e in await _events(db_session, ctx) if e.leave_request_id is not None]
+    assert [(e.entry_type, e.quantity) for e in kept] == [(entry_type, quantity)]
 
 
 async def test_fr_bal_003_a_shift_by_whole_years_keeps_an_import_in_the_surviving_year(

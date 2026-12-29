@@ -9,7 +9,7 @@ from decimal import Decimal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.leave_request import APPROVED, LeaveRequest
+from app.models.leave_request import SUPERSEDED, LeaveRequest
 from app.modules.balances.accrual import compute_accrual, working_year_starts
 from tests.modules.auth.factories import make_account, make_employee
 
@@ -25,20 +25,21 @@ class Context:
     other_leave_type_id: int
     actor_id: int
     other_actor_id: int
-    request_id: int  # согласованная заявка: на неё ссылаются `usage` и `usage_reversal`
+    request_id: int  # заявка, на которую ссылаются `usage` и `usage_reversal`
 
 
 async def make_request(
     session: AsyncSession, employee_id: int, leave_type_id: int, account_id: int
 ) -> int:
-    """Согласованная заявка прямой вставкой: ссылка события списания, шагов у неё нет."""
+    """Заявка прямой вставкой: ссылка события списания, шагов у неё нет. Заменённая, а не
+    действующая: её даты случайны и не должны мешать смене даты приёма (`FR-EMP-001/9`)."""
     request = LeaveRequest(
         employee_id=employee_id,
         leave_type_id=leave_type_id,
         start_date=EVENT_DATE,
         end_date=EVENT_DATE,
         quantity=Decimal(1),
-        status=APPROVED,
+        status=SUPERSEDED,
         created_by_account_id=account_id,
     )
     session.add(request)

@@ -38,11 +38,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.time_utils import utcnow
 from app.models.account import Account
+from app.models.employee import Employee
 from app.models.leave_request import APPROVED, PENDING, RELATED_TRANSFER, LeaveRequest
 from app.models.leave_type import LeaveType
 from app.modules.approvals.routing import create_approval_steps
 from app.modules.balances.accrual import add_months
-from app.modules.balances.service import BalanceEntryError, get_working_year, lock_employee
+from app.modules.balances.service import get_working_year, lock_employee
 from app.modules.business_rules.business_day import business_today
 from app.modules.business_rules.service import LEAVE_USAGE_DEADLINE_MONTHS, get_int
 from app.modules.requests.service import (
@@ -196,21 +197,20 @@ async def usage_deadline(session: AsyncSession, request: LeaveRequest) -> dateti
     (исключительно) + `leave_usage_deadline_months` месяцев - 1 день. `None` - у вида срока нет.
 
     Рабочий год - по дате начала ПЕРВОЙ заявки цепочки переносов (п. 56), поэтому для исходной
-    заявки и для её переноса ответ один. ГРАНИЦА: отпуск, данный за более ранний год, получит срок
+    заявки и для её переноса ответ один. Если она начинается раньше НЫНЕШНЕЙ даты приёма (дату
+    исправили позже, `PR #222 review`, С4), рабочий год берётся по дате приёма: более раннего у
+    сотрудника нет. ГРАНИЦА: отпуск, данный за более ранний год, получит срок
     позже настоящего (годы, с которых дни списаны, срок не читает: условие в `T-M3-08`). Месяцы
     прибавляются к концу года, а не к дате приёма: у принятого 29 февраля срок в високосном году на
     день раньше конца следующего рабочего года."""
     leave_type = await session.get_one(LeaveType, request.leave_type_id)
     if leave_type.code not in WORKING_YEAR_CODES:
         return None
-    first_start = await _first_start_date(session, request.id)
-    try:
-        _, year_end = await get_working_year(session, request.employee_id, first_start)
-    except BalanceEntryError as error:
-        raise LeaveRequestStateError(
-            f"Рабочий год отпуска не определён, срок использования не проверить: {error} "
-            "Проверьте дату приёма в карточке сотрудника (обратитесь к HR)"
-        ) from error
+    hire_date = (
+        await session.scalars(select(Employee.hire_date).where(Employee.id == request.employee_id))
+    ).one()
+    given_on = max(await _first_start_date(session, request.id), hire_date)
+    _, year_end = await get_working_year(session, request.employee_id, given_on)
     months = await get_int(session, LEAVE_USAGE_DEADLINE_MONTHS)
     try:
         return add_months(year_end, months) - datetime.timedelta(days=1)

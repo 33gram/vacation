@@ -18,7 +18,11 @@ from app.models.leave_balance_entry import (
     RECALCULATION,
     LeaveBalanceEntry,
 )
-from app.modules.balances.service import accrue_before_read, get_initial_balance
+from app.modules.balances.service import (
+    accrue_before_read,
+    get_display_balances,
+    get_initial_balance,
+)
 from tests.modules.requests.helpers import kind_by_code
 from tests.modules.requests.test_hire_date_with_usage import Person, _person
 from tests.modules.requests.test_leave_usage import DAY, D, _clock
@@ -54,39 +58,48 @@ async def entries(person: Person, *kinds: str) -> list[LeaveBalanceEntry]:
 
 
 @pytest.mark.parametrize(
-    ("entered", "after", "difference"),
-    [(5, "16.67", None), (4, "15.67", -1), (0, "11.67", -5), ("7.25", "18.92", "2.25")],
+    ("hired", "quantity", "entered", "before", "after"),
+    [
+        (HIRED, 5, 5, 19, "16.67"),
+        (HIRED, 5, 4, 19, "15.67"),
+        (HIRED, 5, 0, 19, "11.67"),
+        (HIRED, 5, "7.25", 19, "18.92"),
+        (D(2020, 3, 1), 60, 5, 74, "16.67"),  # находка 3 ревью PR #223
+    ],
 )
 async def test_the_entered_balance_replaces_the_old_one(
-    db_session, monkeypatch, entered, after, difference
+    db_session, monkeypatch, hired, quantity, entered, before, after
 ) -> None:
-    """`FR-BAL-003/3`: приём 01.03.2026, остаток 5 на 10.06.2026, верная дата приёма 12.03.2026.
-    В журнале одна разница, датой остатка и в новом рабочем году; импорт не тронут."""
-    person = await imported(db_session, monkeypatch)
+    """`FR-BAL-003/3`: остаток на 10.06.2026, верная дата приёма 12.03.2026. Начальный остаток снят
+    с прежнего рабочего года и занесён на новый, импорт не тронут; «за рабочий год» и «всего» -
+    одно число."""
+    person = await imported(db_session, monkeypatch, hired, quantity)
     [event] = await entries(person, INITIAL_IMPORT)
-    before = (event.quantity, event.entry_date, event.working_year_start)
+    row = (event.quantity, event.entry_date, event.working_year_start)
 
     change = await person.move(MOVED, entered)
 
-    assert (change.as_of, change.before, change.after) == (TODAY, 19, Decimal(after))
+    assert (change.as_of, change.before, change.after) == (TODAY, before, Decimal(after))
     assert (change.has_initial_balance, change.has_adjustments) == (True, False)
     assert await person.case.total(TODAY) == Decimal(after)
-    assert (event.quantity, event.entry_date, event.working_year_start) == before
+    assert (event.quantity, event.entry_date, event.working_year_start) == row
     written = await entries(person, INITIAL_CORRECTION)
-    if difference is None:
-        assert written == []
-    else:
-        [correction] = written
-        assert (correction.quantity, correction.entry_date) == (Decimal(difference), ON)
-        assert (correction.working_year_start, correction.working_year_end) == (
-            MOVED,
-            D(2027, 3, 12),
-        )
-        assert correction.actor_account_id == person.case.ctx.hr_account_id
-        assert correction.reason == (
-            "Пересчёт при изменении даты приёма с 01.03.2026 на 12.03.2026: начальный остаток "
-            f"на 10.06.2026 был 5.00, стал {Decimal(entered):.2f}"
-        )
+    moved_to = [] if entered == 0 else [(MOVED, Decimal(entered))]
+    assert [(e.working_year_start, e.quantity) for e in written] == [
+        (event.working_year_start, -quantity),
+        *moved_to,
+    ]
+    assert {(e.entry_date, e.actor_account_id) for e in written} == {
+        (ON, person.case.ctx.hr_account_id)
+    }
+    shown = await get_display_balances(
+        db_session,
+        person.case.ctx.employee_id,
+        person.case.kind.id,
+        current_year_start=MOVED,
+        as_of=TODAY,
+    )
+    assert (shown.by_year[MOVED], shown.total) == (Decimal(after), Decimal(after))
     await person.check(TODAY, [ON])
 
 
@@ -129,7 +142,16 @@ async def test_several_changes_in_a_row_and_the_way_back(db_session, monkeypatch
         assert (initial.on_date, initial.quantity) == (ON, entered)
         await person.check(TODAY, [ON])
 
-    assert [e.quantity for e in await entries(person, INITIAL_CORRECTION)] == [-1, 5, -4]
+    # Третья смена - на целый год: рабочий год дня остатка тот же, число прежнее, событий нет.
+    written = await entries(person, INITIAL_CORRECTION)
+    assert [(e.working_year_start, e.quantity) for e in written] == [
+        (HIRED, -5),
+        (MOVED, 4),
+        (MOVED, -4),
+        (D(2026, 2, 3), 9),
+        (D(2026, 2, 3), -9),
+        (HIRED, 5),
+    ]
 
 
 @pytest.mark.parametrize(

@@ -23,6 +23,7 @@ from app.models.employee import Employee
 from app.models.leave_balance_entry import USAGE, USAGE_REVERSAL, LeaveBalanceEntry
 from app.models.leave_type import LeaveType
 from app.modules.balances.service import (
+    INITIAL_BALANCE_ENTRY_TYPES,
     BalanceConflictError,
     accrue_before_read,
     adjust_balance,
@@ -183,7 +184,8 @@ class Person:
         )
 
     async def check(self, today: datetime.date, shown_on: list[datetime.date]) -> int:
-        """Общий остаток на КАЖДУЮ дату - по модели; показ по годам на даты `shown_on` в сумме равен
+        """Начальный остаток стоит только в рабочем году своего дня. Общий остаток на КАЖДУЮ дату -
+        по модели; показ по годам на даты `shown_on` в сумме равен
         ему, минус - только у текущего года. Возвращает число проверенных дат."""
         employee_id, kind_id = self.case.ctx.employee_id, self.case.kind.id
         await accrue_before_read(self.session, employee_id=employee_id, as_of=today)
@@ -196,6 +198,7 @@ class Person:
             .group_by(LeaveBalanceEntry.entry_date)
         )
         by_day = dict(rows.tuples().all())
+        await self.check_initial_year()
         end = today if self.last_day is None else min(today, self.last_day)
         day = first = min([self.hired, *by_day]) - DAY
         total = ZERO
@@ -213,6 +216,23 @@ class Person:
             if current is not None:
                 assert [y for y, days in shown.by_year.items() if days < 0] in ([], [current])
         return (end - first).days + 1
+
+
+    async def check_initial_year(self) -> None:
+        rows = await self.session.execute(
+            select(LeaveBalanceEntry.working_year_start, func.sum(LeaveBalanceEntry.quantity))
+            .where(
+                LeaveBalanceEntry.employee_id == self.case.ctx.employee_id,
+                LeaveBalanceEntry.leave_type_id == self.case.kind.id,
+                LeaveBalanceEntry.entry_type.in_(INITIAL_BALANCE_ENTRY_TYPES),
+            )
+            .group_by(LeaveBalanceEntry.working_year_start)
+        )
+        by_year = {start: days for start, days in rows.tuples() if days != 0}
+        expected = {}
+        if self.initial is not None and self.initial[1] != 0:
+            expected = {year_starts(self.hired, self.initial[0])[-1]: self.initial[1]}
+        assert by_year == expected, self.hired
 
 
 async def _person(session, hired: datetime.date) -> Person:

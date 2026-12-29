@@ -897,7 +897,7 @@ async def get_initial_balance(session: AsyncSession, employee_id: int) -> Initia
     return InitialBalance(on_date=on_date, quantity=Decimal(quantity))
 
 
-async def _correct_initial_balance(
+async def _move_initial_balance(
     session: AsyncSession,
     *,
     employee_id: int,
@@ -906,32 +906,56 @@ async def _correct_initial_balance(
     reason_prefix: str,
     actor_account_id: int,
 ) -> None:
-    """Уточнение начального остатка при смене даты приёма (`FR-BAL-003/3`): ОДНО событие на
-    разницу между введённым и действующим, датированное днём остатка и отнесённое к рабочему году
-    этого дня по НОВОЙ дате приёма. Разница ноль - события нет. Прежние события не меняются."""
+    """Переносит начальный остаток целиком в рабочий год его дня D по НЫНЕШНЕЙ дате приёма
+    (`FR-BAL-003/3`, раздел 13 п. 87). Сумма начального остатка (импорт и уточнения) каждого другого
+    года снимается, в году D она доводится до введённого значения. Все события датированы D, поэтому
+    прежние года дают по нему ноль на любую дату. Нулевых событий нет, прежние не меняются."""
     initial = await get_initial_balance(session, employee_id)
     if initial is None:
         raise BalanceEntryError("Начального остатка у сотрудника нет: уточнять нечего.")
-    difference = new_quantity - initial.quantity
-    if difference == 0:
-        return
-    year_start, year_end = await get_working_year(session, employee_id, initial.on_date)
-    session.add(
-        LeaveBalanceEntry(
-            employee_id=employee_id,
-            leave_type_id=leave_type_id,
-            working_year_start=year_start,
-            working_year_end=year_end,
-            entry_type=INITIAL_CORRECTION,
-            quantity=difference,
-            entry_date=initial.on_date,
-            reason=(
-                f"{reason_prefix}: начальный остаток на {initial.on_date:%d.%m.%Y} был "
-                f"{initial.quantity:.2f}, стал {new_quantity:.2f}"
-            ),
-            actor_account_id=actor_account_id,
+    rows = await session.execute(
+        select(
+            LeaveBalanceEntry.working_year_start,
+            func.max(LeaveBalanceEntry.working_year_end),
+            func.sum(LeaveBalanceEntry.quantity),
         )
+        .where(
+            LeaveBalanceEntry.employee_id == employee_id,
+            LeaveBalanceEntry.leave_type_id == leave_type_id,
+            LeaveBalanceEntry.entry_type.in_(INITIAL_BALANCE_ENTRY_TYPES),
+        )
+        .group_by(LeaveBalanceEntry.working_year_start)
+        .order_by(LeaveBalanceEntry.working_year_start)
     )
+    year = await get_working_year(session, employee_id, initial.on_date)
+    already = Decimal(0)
+    changes = []
+    for start, end, quantity in rows.tuples():
+        if start == year[0]:
+            already = quantity
+        else:
+            changes.append((start, end, -quantity, "снято с прежнего рабочего года"))
+    changes.append((*year, new_quantity - already, "занесено на рабочий год"))
+    for start, end, quantity, done in changes:
+        if quantity == 0:
+            continue
+        session.add(
+            LeaveBalanceEntry(
+                employee_id=employee_id,
+                leave_type_id=leave_type_id,
+                working_year_start=start,
+                working_year_end=end,
+                entry_type=INITIAL_CORRECTION,
+                quantity=quantity,
+                entry_date=initial.on_date,
+                reason=(
+                    f"{reason_prefix}: начальный остаток на {initial.on_date:%d.%m.%Y} был "
+                    f"{initial.quantity:.2f}, стал {new_quantity:.2f}; {done} {start:%d.%m.%Y}-"
+                    f"{end - datetime.timedelta(days=1):%d.%m.%Y}"
+                ),
+                actor_account_id=actor_account_id,
+            )
+        )
     await session.flush()
 
 
@@ -1262,8 +1286,8 @@ async def recalculate_balance(
     п. 84, 85): событий о них не пишется, в общий остаток они входят, минус прежнего года гасит
     показ (`get_display_balances`).
 
-    НАЧАЛЬНЫЙ ОСТАТОК тоже остаётся на прежнем году, а введённое HR значение `initial_balance`
-    приводит его к новому: событие `initial_correction` на разницу (`/3`, п. 87). Что значение
+    НАЧАЛЬНЫЙ ОСТАТОК переносится целиком в рабочий год своего дня по новой дате приёма, со
+    значением `initial_balance`, которое ввёл HR (`_move_initial_balance`, `/3`, п. 87). Что оно
     введено, если остаток есть, и что новая дата приёма не позже его даты, проверяет вызывающий
     (`employees/hire_date_change.py`) до любой записи; здесь `None` значит «не уточнять».
 
@@ -1449,7 +1473,7 @@ async def recalculate_balance(
         f"на {new_hire_date:%d.%m.%Y}"
     )
     if initial_balance is not None:
-        await _correct_initial_balance(
+        await _move_initial_balance(
             session,
             employee_id=employee_id,
             leave_type_id=leave_type_id,

@@ -16,6 +16,7 @@ from app.models.leave_balance_entry import (
     INITIAL_CORRECTION,
 )
 from app.modules.balances.service import (
+    INITIAL_BALANCE_ENTRY_TYPES,
     BalanceEntryError,
     count_entries_after_date,
     get_total_balance,
@@ -43,32 +44,66 @@ async def _imported(session) -> Context:
     return ctx
 
 
-async def _moved(session, ctx: Context, initial_balance: Decimal | None) -> None:
+async def _initial_by_year(session, ctx: Context) -> dict:
+    by_year: dict = {}
+    for event in await _events(session, ctx):
+        if event.entry_type in INITIAL_BALANCE_ENTRY_TYPES:
+            start = event.working_year_start
+            by_year[start] = by_year.get(start, 0) + event.quantity
+    return by_year
+
+
+async def _moved(session, ctx: Context, initial_balance: Decimal | None, old=OLD) -> None:
     await _set_hire(session, ctx, NEW)
     await recalculate_balance(
         session,
         employee_id=ctx.employee_id,
         actor_account_id=ctx.actor_id,
         as_of=AS_OF,
-        changes={"hire_date": (OLD, NEW)},
+        changes={"hire_date": (old, NEW)},
         initial_balance=initial_balance,
     )
 
 
-async def test_the_difference_is_one_event_of_the_day_of_the_balance(db_session) -> None:
-    """`FR-BAL-003/3`: разница, дата остатка, рабочий год по новой дате приёма, автор и причина."""
+async def test_the_whole_balance_moves_to_the_year_of_its_day(db_session) -> None:
+    """`FR-BAL-003/3`: снято с прежнего рабочего года, занесено на новый; дата остатка, автор и
+    причина у каждого события."""
     ctx = await _imported(db_session)
 
     await _moved(db_session, ctx, Decimal("7.5"))
 
-    [event] = [e for e in await _events(db_session, ctx) if e.entry_type == INITIAL_CORRECTION]
-    assert (event.quantity, event.entry_date) == (Decimal("2.50"), ON)
-    assert (event.working_year_start, event.working_year_end) == (NEW, D(2027, 3, 20))
-    assert event.actor_account_id == ctx.actor_id
-    assert event.reason.endswith("начальный остаток на 01.05.2026 был 5.00, стал 7.50")
+    events = [e for e in await _events(db_session, ctx) if e.entry_type == INITIAL_CORRECTION]
+    why = "начальный остаток на 01.05.2026 был 5.00, стал 7.50; "
+    prefix = f"Пересчёт при изменении даты приёма с 10.03.2026 на 20.03.2026: {why}"
+    taken = "снято с прежнего рабочего года 10.03.2026-09.03.2027"
+    entered = "занесено на рабочий год 20.03.2026-19.03.2027"
+    assert [
+        (e.quantity, e.entry_date, e.working_year_start, e.working_year_end, e.reason)
+        for e in events
+    ] == [
+        (-5, ON, OLD, D(2027, 3, 10), prefix + taken),
+        (Decimal("7.5"), ON, NEW, D(2027, 3, 20), prefix + entered),
+    ]
+    assert {e.actor_account_id for e in events} == {ctx.actor_id}
     # С 20.03 шаги 03.04 и 03.05 и далее: покрыт только первый, к 24.10 положено семь месяцев.
     total = await get_total_balance(db_session, ctx.employee_id, ctx.leave_type_id)
     assert total == Decimal("7.50") + Decimal("16.33") - Decimal("2.33")
+
+
+async def test_it_is_taken_off_every_year_it_stands_on(db_session) -> None:
+    """`FR-BAL-003/3`: сумма прежних лет снята с КАЖДОГО из них. Так записывала перенос первая
+    редакция PR #223: импорт на одном году, разница на другом."""
+    ctx = await _imported(db_session)
+    between = D(2026, 3, 15)
+    await _set_hire(db_session, ctx, between)
+    leftover = _import_event(ctx, between, Decimal(-2), ON)
+    leftover.entry_type, leftover.reason = INITIAL_CORRECTION, "разница"
+    db_session.add(leftover)
+    await db_session.flush()
+
+    await _moved(db_session, ctx, Decimal(4), old=between)
+
+    assert await _initial_by_year(db_session, ctx) == {OLD: 0, between: 0, NEW: 4}
 
 
 async def test_a_correction_without_an_initial_balance_is_refused(db_session) -> None:
@@ -87,7 +122,7 @@ async def test_it_is_counted_among_the_events_after_the_last_day(db_session) -> 
     await _moved(db_session, ctx, Decimal(4))
 
     after = await count_entries_after_date(db_session, ctx.employee_id, after=D(2026, 4, 1))
-    assert (before, after) == (1, 2)
+    assert (before, after) == (1, 3)
 
 
 # --- миграция 0019 --------------------------------------------------------------------------------
@@ -137,7 +172,7 @@ async def test_the_migration_does_not_go_down_over_a_correction(db_session) -> N
     connection = await db_session.connection()
     before = await connection.run_sync(_checks)
 
-    with pytest.raises(RuntimeError, match=r"уточнения начального остатка \(1\)"):
+    with pytest.raises(RuntimeError, match=r"уточнения начального остатка \(2\)"):
         await connection.run_sync(_migrate, "downgrade")
 
     assert await connection.run_sync(_checks) == before

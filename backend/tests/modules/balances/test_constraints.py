@@ -79,8 +79,14 @@ async def test_working_year_must_end_after_it_starts(db_session, end_offset_days
 
 # --- соглашение о знаке: по каждому типу события -----------------------------
 
-_ACTOR_TYPES = {"manual_adjustment", "recalculation", "initial_import", "termination_closeout"}
-_REASON_TYPES = {"manual_adjustment", "recalculation"}
+_ACTOR_TYPES = {
+    "manual_adjustment",
+    "recalculation",
+    "initial_import",
+    "initial_correction",
+    "termination_closeout",
+}
+_REASON_TYPES = {"manual_adjustment", "recalculation", "initial_correction"}
 
 
 _SIGN_REJECTED = [
@@ -94,6 +100,7 @@ _SIGN_REJECTED = [
     ("usage", 3, "ck_leave_balance_entries_negative_types"),
     ("manual_adjustment", 0, "ck_leave_balance_entries_nonzero_types"),
     ("recalculation", 0, "ck_leave_balance_entries_nonzero_types"),
+    ("initial_correction", 0, "ck_leave_balance_entries_nonzero_types"),
     # Отметка фиксации - ровно ноль (FR-EMP-004/6, миграция 0012).
     ("termination_closeout", -14, "ck_leave_balance_entries_zero_types"),
     ("termination_closeout", 3, "ck_leave_balance_entries_zero_types"),
@@ -108,6 +115,8 @@ _SIGN_ACCEPTED = [
     ("manual_adjustment", "-2.50"),
     ("recalculation", "1"),
     ("recalculation", "-1"),
+    ("initial_correction", "1"),
+    ("initial_correction", "-1"),
     ("termination_closeout", "0"),
 ]
 

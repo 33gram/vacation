@@ -385,7 +385,7 @@ async def test_the_endpoint_forecast_leaves_out_years_closed_by_an_initial_impor
             working_year_end=datetime.date(2026, 5, 1),
             entry_type=INITIAL_IMPORT,
             quantity=Decimal("5"),
-            entry_date=TODAY,
+            entry_date=datetime.date(2026, 4, 30),
             actor_account_id=ctx.actor_id,
         )
     )
@@ -394,9 +394,6 @@ async def test_the_endpoint_forecast_leaves_out_years_closed_by_an_initial_impor
     main = _main(await _get(api_client, employee, own, far))
 
     # Годы 2023-24 и 2024-25 закрыты целиком (по 28), год самого остатка 2025-26 - ДАТОЙ
-    # остатка (`entry_date` = TODAY, позже конца года, поэтому на деле тоже целиком): остаются
-    # 5 импортированных и начисление за 2026-27 и 2027-28. ДАННЫЕ НЕСОГЛАСОВАННЫ НАМЕРЕННО
-    # (остаток на сегодня за год 2025): тест охраняет, что покрытие не ПРОТЕКАЕТ в другой год
-    # (условие `cover.year_start == accrual.working_year_start` в `accrue_leave`); не «чинить»
-    # согласованием даты с годом.
+    # остатка (последний его день, поэтому на деле тоже целиком): остаются 5 импортированных и
+    # начисление за 2026-27 и 2027-28.
     assert Decimal(main["total_balance"]) == expected_total_accrual(hire, far) - 3 * 28 + 5

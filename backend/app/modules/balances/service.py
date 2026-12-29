@@ -39,10 +39,10 @@ API (`router.py`), функции этого модуля её не ограни
 Сумма уже начисленного — это не остаток (остаток включает списания и корректировки)
 и ему не конкурент: единственное место вычисления остатка по-прежнему одно.
 
-НАЧАЛЬНЫЙ ОСТАТОК (`FR-BAL-001/4`, `T-M1-36`). Рабочий год, за который занесён
-`initial_import`, закрыт для начисления ДО даты остатка: шаги с датой не позже неё
-покрыты (покрытие — накопленное на последнем таком шаге, а НЕ сумма остатка из журнала:
-HR-число может быть меньше вычисленного, и тогда шаги до даты были бы записаны заново),
+НАЧАЛЬНЫЙ ОСТАТОК (`FR-BAL-001/4`, `T-M1-36`). Рабочий год, в который попадает дата
+`initial_import` по нынешней дате приёма (`T-M3-46`), закрыт для начисления ДО даты остатка: шаги
+с датой не позже неё покрыты (покрытие — накопленное на последнем таком шаге, а НЕ сумма остатка
+из журнала: HR-число может быть меньше вычисленного, и тогда шаги до даты были бы записаны заново),
 шаги позже неё идут обычным порядком. Годы ДО года остатка закрыты целиком
 (`AccrualClosedError`). ГРАНИЦА: покрытие считается по ДЕЙСТВУЮЩЕЙ норме, а занесённое число —
 по норме на момент выгрузки; смена нормы посреди года (`T-M1-64`) складывает год из двух норм.
@@ -71,6 +71,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.employee import Employee
 from app.models.leave_balance_entry import (
     ACCRUAL,
+    INITIAL_CORRECTION,
     INITIAL_IMPORT,
     MANUAL_ADJUSTMENT,
     RECALCULATION,
@@ -119,10 +120,18 @@ FORECAST_HORIZON_YEARS = 5
 #     прошлое использование, и считать его начисленным значило бы заглушить
 #     законное начисление; вместо этого начисление закрыто ДО даты начального
 #     остатка: годы до его года целиком (`AccrualClosedError`), его год - шаги с датой
-#     не позже остатка (`FR-BAL-001/4`, `T-M1-36`).
+#     не позже остатка (`FR-BAL-001/4`, `T-M1-36`);
+#   - `initial_correction` НЕ входит по той же причине: это тот же начальный остаток, уточнённый
+#     при смене даты приёма (`FR-BAL-003/3`, `T-M3-46`).
 # Расширять набор - осознанно: каждый тип сюда ломает или чинит двойной счёт.
 ALREADY_ACCRUED_ENTRY_TYPES = (ACCRUAL, RECALCULATION)
 
+# Действующий начальный остаток - сумма этих событий (`get_initial_balance`).
+INITIAL_BALANCE_ENTRY_TYPES = (INITIAL_IMPORT, INITIAL_CORRECTION)
+
+# Кто правит остаток вручную (строка «Ручная корректировка остатка» матрицы раздела 7) и вводит
+# начальный остаток при смене даты приёма (`FR-BAL-003/5`).
+BALANCE_EDITOR_ROLES = ("hr_admin",)
 
 # События, ПОРОЖДЁННЫЕ АВТОМАТИЧЕСКИМ НАЧИСЛЕНИЕМ, а не решением человека: шаг начисления
 # (`accrual`) и закрытие рабочего года при пересчёте (`recalculation`, арифметика над прежними
@@ -141,20 +150,18 @@ AUTOMATIC_ENTRY_TYPES = (ACCRUAL, RECALCULATION)
 # после неё: остаток без них верен, а корректировка сделала бы его неверным (ревью PR #221).
 NOT_REPORTED_AFTER_TERMINATION = (*AUTOMATIC_ENTRY_TYPES, USAGE, USAGE_REVERSAL)
 
-# События, которые смене даты приёма НЕ мешают (`FR-BAL-003/2`, раздел 13 п. 84, 85): начисленное
-# закрывает пересчёт, остальные остаются на прежнем рабочем году и входят в общий остаток; отметка
-# фиксации величины не несёт. Перечень РАЗРЕШЁННЫХ, а не запрещённых: новый тип события даёт отказ,
-# пока о нём не решат.
+# События, которые смене даты приёма НЕ мешают (`FR-BAL-003/2`, `/3`, раздел 13 п. 84, 85, 87):
+# начисленное закрывает пересчёт, остальные остаются на прежнем рабочем году и входят в общий
+# остаток; отметка фиксации величины не несёт. Перечень РАЗРЕШЁННЫХ, а не запрещённых: новый тип
+# события даёт отказ, пока о нём не решат.
 _NOT_HINDERING_NEW_HIRE_DATE = (
     *ALREADY_ACCRUED_ENTRY_TYPES,
     USAGE,
     USAGE_REVERSAL,
     MANUAL_ADJUSTMENT,
+    *INITIAL_BALANCE_ENTRY_TYPES,
     TERMINATION_CLOSEOUT,
 )
-
-# Как отказ в смене даты приёма называет события, которые ей мешают; прочие - своим кодом.
-_BLOCKING_NAMES = {INITIAL_IMPORT: "начальный остаток"}
 
 
 class BalanceEntryError(Exception):
@@ -186,8 +193,8 @@ class AccrualAttribution:
 
 
 class AccrualClosedError(BalanceEntryError):
-    """Начисление по рабочему году закрыто начальным остатком: событие
-    `initial_import` занесено за БОЛЕЕ ПОЗДНИЙ рабочий год. Ничего не записано.
+    """Начисление по рабочему году закрыто начальным остатком: его дата попадает в БОЛЕЕ ПОЗДНИЙ
+    рабочий год. Ничего не записано.
 
     РЕШЕНИЕ ЗАКАЗЧИКА (`T-M1-36`, `FR-BAL-001/4`, раздел 13 п. 43): начальный остаток - остаток
     НА ДАТУ ИМПОРТА. Целиком закрыты только годы ДО года импорта; сам год импорта закрыт лишь
@@ -708,13 +715,7 @@ async def record_termination_closeout(
     вызывающий: карточка и отметка пишутся одной транзакцией."""
     if actor_account_id is None:
         raise BalanceEntryError("Не указан автор фиксации остатка.")
-    leave_type_id = await session.scalar(
-        select(LeaveType.id).where(LeaveType.code == MAIN_LEAVE_TYPE_CODE)
-    )
-    if leave_type_id is None:
-        raise LeaveTypeNotSeededError(
-            f"В справочнике нет основного вида отпуска {MAIN_LEAVE_TYPE_CODE!r}."
-        )
+    leave_type_id = await _main_leave_type_id(session)
     year_start, year_end = await get_working_year(session, employee_id, termination_date)
     session.add(
         LeaveBalanceEntry(
@@ -748,9 +749,10 @@ async def count_entries_after_date(
     начисления после даты остаются в журнале: `accrual` там возможен и бывает (прогон: шаг
     30.11.2026 при дате увольнения 02.11.2026), как и закрывающие его `recalculation`. Возможны
     также `manual_adjustment` (корректировка работающего, датированная бизнес-днём),
-    `initial_import` (дата импорта - бизнес-день), `usage` и `usage_reversal` (отпуск согласован
-    или отменён позже даты увольнения, оформленного задним числом); `termination_closeout`
-    датирован ровно датой увольнения, не позже. Считаются корректировка и начальный остаток.
+    `initial_import` и `initial_correction` (дата импорта - бизнес-день), `usage` и
+    `usage_reversal` (отпуск согласован или отменён позже даты увольнения, оформленного задним
+    числом); `termination_closeout` датирован ровно датой увольнения, не позже. Считаются
+    корректировка, начальный остаток и его уточнение.
     `usage` и `usage_reversal` исключены, потому что действий не требуют (довод - у константы);
     `accrual` и `recalculation` - (раздел 13 п. 46), потому что иначе
     предупреждение срабатывало бы при любом увольнении задним числом, где шаг начисления попал
@@ -806,6 +808,17 @@ async def lock_employee(session: AsyncSession, employee_id: int) -> Employee | N
     )
 
 
+async def _main_leave_type_id(session: AsyncSession) -> int:
+    leave_type_id = await session.scalar(
+        select(LeaveType.id).where(LeaveType.code == MAIN_LEAVE_TYPE_CODE)
+    )
+    if leave_type_id is None:
+        raise LeaveTypeNotSeededError(
+            f"В справочнике нет основного вида отпуска {MAIN_LEAVE_TYPE_CODE!r}."
+        )
+    return leave_type_id
+
+
 async def _require_main_leave_type(session: AsyncSession, leave_type_id: int) -> None:
     """Вид существует и он основной. Проверяется ДО блокировки строки
     сотрудника: неверный вызов не должен держать её до конца транзакции
@@ -823,39 +836,143 @@ async def _require_main_leave_type(session: AsyncSession, leave_type_id: int) ->
 
 @dataclass(frozen=True)
 class ImportCover:
-    """Самый поздний начальный остаток по виду: рабочий год, за который он занесён, и дата,
-    на которую он действует."""
+    """Что начальный остаток закрывает для начисления: рабочий год, в который попадает дата остатка
+    по НЫНЕШНЕЙ дате приёма, и сама дата."""
 
     year_start: datetime.date
     on_date: datetime.date
 
 
 async def _latest_import(
-    session: AsyncSession, employee_id: int, leave_type_id: int
+    session: AsyncSession, employee: Employee, leave_type_id: int
 ) -> ImportCover | None:
-    """Начальный остаток с самой поздней датой по этому виду (при равных датах - с самым
-    поздним годом): по нему считается, что закрыто для начисления (`FR-BAL-001/4`)."""
-    row = (
-        await session.execute(
-            select(LeaveBalanceEntry.working_year_start, LeaveBalanceEntry.entry_date)
-            .where(
-                LeaveBalanceEntry.employee_id == employee_id,
-                LeaveBalanceEntry.leave_type_id == leave_type_id,
-                LeaveBalanceEntry.entry_type == INITIAL_IMPORT,
-            )
-            .order_by(
-                LeaveBalanceEntry.entry_date.desc(), LeaveBalanceEntry.working_year_start.desc()
-            )
-            .limit(1)
+    """Начальный остаток с самой поздней датой по этому виду: по нему считается, что закрыто для
+    начисления (`FR-BAL-001/4`). Год ВЫВОДИТСЯ из даты приёма, а не читается из события: после
+    смены даты приёма событие остаётся на прежнем рабочем году (`FR-BAL-003/3`), а закрывать надо
+    нынешний. Без смены даты это один и тот же год: импорт относит событие к нему же
+    (`get_working_year`).
+
+    Остаток на дату раньше приёма через Систему не получить (`FR-BAL-003/4`); если он есть, он не
+    закрывает ничего."""
+    on_date = await _initial_balance_date(session, employee.id, leave_type_id)
+    if on_date is None:
+        return None
+    year_start, _ = working_year_containing(employee.hire_date, max(on_date, employee.hire_date))
+    return ImportCover(year_start, on_date)
+
+
+async def _initial_balance_date(
+    session: AsyncSession, employee_id: int, leave_type_id: int
+) -> datetime.date | None:
+    return await session.scalar(
+        select(func.max(LeaveBalanceEntry.entry_date)).where(
+            LeaveBalanceEntry.employee_id == employee_id,
+            LeaveBalanceEntry.leave_type_id == leave_type_id,
+            LeaveBalanceEntry.entry_type == INITIAL_IMPORT,
         )
-    ).first()
-    return None if row is None else ImportCover(row.working_year_start, row.entry_date)
+    )
+
+
+@dataclass(frozen=True)
+class InitialBalance:
+    """Начальный остаток, как он действует сейчас: занесённый импортом плюс все уточнения."""
+
+    on_date: datetime.date
+    quantity: Decimal
+
+
+async def get_initial_balance(session: AsyncSession, employee_id: int) -> InitialBalance | None:
+    """Действующий начальный остаток по ОСНОВНОМУ виду (`FR-BAL-003/3`); `None` - не заносился."""
+    leave_type_id = await _main_leave_type_id(session)
+    on_date = await _initial_balance_date(session, employee_id, leave_type_id)
+    if on_date is None:
+        return None
+    quantity = await session.scalar(
+        select(func.sum(LeaveBalanceEntry.quantity)).where(
+            LeaveBalanceEntry.employee_id == employee_id,
+            LeaveBalanceEntry.leave_type_id == leave_type_id,
+            LeaveBalanceEntry.entry_type.in_(INITIAL_BALANCE_ENTRY_TYPES),
+        )
+    )
+    return InitialBalance(on_date=on_date, quantity=Decimal(quantity))
+
+
+async def _correct_initial_balance(
+    session: AsyncSession,
+    *,
+    employee_id: int,
+    leave_type_id: int,
+    new_quantity: Decimal,
+    reason_prefix: str,
+    actor_account_id: int,
+) -> None:
+    """Уточнение начального остатка при смене даты приёма (`FR-BAL-003/3`): ОДНО событие на
+    разницу между введённым и действующим, датированное днём остатка и отнесённое к рабочему году
+    этого дня по НОВОЙ дате приёма. Разница ноль - события нет. Прежние события не меняются."""
+    initial = await get_initial_balance(session, employee_id)
+    if initial is None:
+        raise BalanceEntryError("Начального остатка у сотрудника нет: уточнять нечего.")
+    difference = new_quantity - initial.quantity
+    if difference == 0:
+        return
+    year_start, year_end = await get_working_year(session, employee_id, initial.on_date)
+    session.add(
+        LeaveBalanceEntry(
+            employee_id=employee_id,
+            leave_type_id=leave_type_id,
+            working_year_start=year_start,
+            working_year_end=year_end,
+            entry_type=INITIAL_CORRECTION,
+            quantity=difference,
+            entry_date=initial.on_date,
+            reason=(
+                f"{reason_prefix}: начальный остаток на {initial.on_date:%d.%m.%Y} был "
+                f"{initial.quantity:.2f}, стал {new_quantity:.2f}"
+            ),
+            actor_account_id=actor_account_id,
+        )
+    )
+    await session.flush()
+
+
+async def has_manual_adjustments(session: AsyncSession, employee_id: int) -> bool:
+    """Есть ли по основному виду ручные корректировки (`FR-BAL-003/6`)."""
+    leave_type_id = await _main_leave_type_id(session)
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    LeaveBalanceEntry.employee_id == employee_id,
+                    LeaveBalanceEntry.leave_type_id == leave_type_id,
+                    LeaveBalanceEntry.entry_type == MANUAL_ADJUSTMENT,
+                )
+            )
+        )
+    )
+
+
+async def get_main_balance(
+    session: AsyncSession,
+    employee_id: int,
+    *,
+    as_of: datetime.date,
+    zone: zoneinfo.ZoneInfo | None = None,
+) -> Decimal:
+    """Общий остаток основного вида на `as_of`, каким его дал бы показ (`FR-BAL-003/6`): записанное
+    плюс начисление, до которого журнал ещё не дошёл. В журнал ничего не пишет."""
+    missing = await accrue_before_read(
+        session, employee_id=employee_id, as_of=as_of, zone=zone, write=False
+    )
+    recorded = await get_total_balance(
+        session, employee_id, await _main_leave_type_id(session), as_of=as_of
+    )
+    return recorded + sum(missing.accrued.values(), Decimal(0))
 
 
 def _closed_by_import_message(year_start: datetime.date, cover: ImportCover) -> str:
     return (
         f"Начисление за рабочий год с {year_start:%d.%m.%Y} закрыто: начальный остаток на "
-        f"{cover.on_date:%d.%m.%Y} занесён за рабочий год с {cover.year_start:%d.%m.%Y}."
+        f"{cover.on_date:%d.%m.%Y} относится к рабочему году с {cover.year_start:%d.%m.%Y}."
     )
 
 
@@ -894,7 +1011,7 @@ async def accrue_leave(
 
     «Уже начислено» - сумма событий типов `ALREADY_ACCRUED_ENTRY_TYPES`
     (`accrual` и `recalculation`), см. оговорку у константы. По году, который
-    закрыт начальным остатком ЦЕЛИКОМ (`initial_import` занесён за более поздний год),
+    закрыт начальным остатком ЦЕЛИКОМ (дата `initial_import` в более позднем году),
     начисление не выполняется: `AccrualClosedError`, событий нет. Год самого начального
     остатка закрыт только до его даты (`FR-BAL-001/4`, решение заказчика `T-M1-36`): шаги с датой
     не позже неё покрыты остатком, шаги позже неё начисляются, поэтому шаг, ближайший после
@@ -946,7 +1063,7 @@ async def accrue_leave(
     except ValueError as error:
         raise BalanceEntryError(str(error)) from error
 
-    cover = await _latest_import(session, employee_id, leave_type_id)
+    cover = await _latest_import(session, employee, leave_type_id)
     if cover is not None and cover.year_start > accrual.working_year_start:
         raise AccrualClosedError(_closed_by_import_message(accrual.working_year_start, cover))
 
@@ -1072,7 +1189,7 @@ async def accrue_all_working_years(
     # `zone` - пояс, уже прочитанный вызывающим (один запрос параметра на операцию, PR #198);
     # без него `business_date_of` читает параметр сам.
     card_date = await business_date_of(session, employee.created_at, zone=zone)
-    cover = await _latest_import(session, employee_id, leave_type_id)
+    cover = await _latest_import(session, employee, leave_type_id)
     starts = working_year_starts(employee.hire_date, as_of)
     accrued: dict[datetime.date, Decimal] = {}
     skipped: dict[datetime.date, str] = {}
@@ -1128,6 +1245,7 @@ async def recalculate_balance(
     as_of: datetime.date,
     changes: Mapping[str, tuple[object, object]],
     zone: zoneinfo.ZoneInfo | None = None,
+    initial_balance: Decimal | None = None,
 ) -> RecalculationResult:
     """Пересчёт остатка при смене даты приёма (`FR-BAL-003`, `T-M2-07`).
 
@@ -1144,10 +1262,14 @@ async def recalculate_balance(
     п. 84, 85): событий о них не пишется, в общий остаток они входят, минус прежнего года гасит
     показ (`get_display_balances`).
 
-    ГРОМКИЙ ОТКАЗ (`BalanceConflictError`, ничего не записано, `/3`): в исчезающем году есть
-    начальный остаток (`initial_import`) или событие типа, которого нет в
-    `_NOT_HINDERING_NEW_HIRE_DATE`. Читаются события только основного вида: начальный остаток
-    остальных смене даты не мешает и остаётся на прежнем году.
+    НАЧАЛЬНЫЙ ОСТАТОК тоже остаётся на прежнем году, а введённое HR значение `initial_balance`
+    приводит его к новому: событие `initial_correction` на разницу (`/3`, п. 87). Что значение
+    введено, если остаток есть, и что новая дата приёма не позже его даты, проверяет вызывающий
+    (`employees/hire_date_change.py`) до любой записи; здесь `None` значит «не уточнять».
+
+    ГРОМКИЙ ОТКАЗ (`BalanceConflictError`, ничего не записано): в исчезающем году есть событие
+    типа, которого нет в `_NOT_HINDERING_NEW_HIRE_DATE`. Читаются события только основного вида:
+    начальный остаток остальных смене даты не мешает и остаётся на прежнем году.
 
     Сотрудник без событий основного вида - пусто: начислять по нему будет
     ленивое начисление при чтении (`T-M2-19`). Дата приёма не менялась - пусто.
@@ -1222,13 +1344,7 @@ async def recalculate_balance(
         return _nothing_recalculated()
     if actor_account_id is None:
         raise BalanceEntryError("Не указан автор пересчёта.")
-    leave_type_id = await session.scalar(
-        select(LeaveType.id).where(LeaveType.code == MAIN_LEAVE_TYPE_CODE)
-    )
-    if leave_type_id is None:
-        raise LeaveTypeNotSeededError(
-            f"В справочнике нет основного вида отпуска {MAIN_LEAVE_TYPE_CODE!r}."
-        )
+    leave_type_id = await _main_leave_type_id(session)
     employee = await lock_employee(session, employee_id)
     if employee is None:
         raise BalanceEntryError("Сотрудник не найден.")
@@ -1270,13 +1386,13 @@ async def recalculate_balance(
     ]
     if blocking:
         listed = "; ".join(
-            f"{_BLOCKING_NAMES.get(event.entry_type, event.entry_type)} {event.quantity} от "
+            f"{event.entry_type} {event.quantity} от "
             f"{event.entry_date:%d.%m.%Y} (рабочий год с {event.working_year_start:%d.%m.%Y})"
             for event in blocking
         )
         raise BalanceConflictError(
             "hire_date: Дату приёма изменить нельзя: она сдвинет рабочие годы сотрудника, а к "
-            f"прежнему году отнесён остаток, который Система переносить не умеет: {listed}. "
+            f"прежнему году отнесены события, которые Система переносить не умеет: {listed}. "
             "Карточка не изменена."
         )
 
@@ -1328,6 +1444,19 @@ async def recalculate_balance(
             )
             remaining -= quantity
         closed[start] = -accrued
+    reason_prefix = (
+        f"Пересчёт при изменении даты приёма с {old_hire_date:%d.%m.%Y} "
+        f"на {new_hire_date:%d.%m.%Y}"
+    )
+    if initial_balance is not None:
+        await _correct_initial_balance(
+            session,
+            employee_id=employee_id,
+            leave_type_id=leave_type_id,
+            new_quantity=initial_balance,
+            reason_prefix=reason_prefix,
+            actor_account_id=actor_account_id,
+        )
     # Начисление по новым годам несёт автора пересчёта и его причину:
     # FR-BAL-003 требует их у КАЖДОЙ записи, порождённой пересчётом, в том числе
     # когда ни один год не исчез (сдвиг на целое число лет) и закрывающих строк нет.
@@ -1339,10 +1468,7 @@ async def recalculate_balance(
         zone=zone,
         attribution=AccrualAttribution(
             actor_account_id=actor_account_id,
-            reason_prefix=(
-                f"Пересчёт при изменении даты приёма с {old_hire_date:%d.%m.%Y} "
-                f"на {new_hire_date:%d.%m.%Y}"
-            ),
+            reason_prefix=reason_prefix,
         ),
     )
     return RecalculationResult(closed_years=closed, catch_up=catch_up)
@@ -1412,13 +1538,7 @@ async def accrue_before_read(
     `LeaveTypeNotSeededError`) НЕ перехватывается - устаревшее число молча не
     отдаётся. `excluded_days` = 0 - оговорка до периодов без содержания (M3). `write=False` - расчёт
     без записи (`forecast_accrual`)."""
-    leave_type_id = await session.scalar(
-        select(LeaveType.id).where(LeaveType.code == MAIN_LEAVE_TYPE_CODE)
-    )
-    if leave_type_id is None:
-        raise LeaveTypeNotSeededError(
-            f"В справочнике нет основного вида отпуска {MAIN_LEAVE_TYPE_CODE!r}."
-        )
+    leave_type_id = await _main_leave_type_id(session)
     return await accrue_all_working_years(
         session,
         employee_id=employee_id,

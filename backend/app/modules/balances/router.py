@@ -40,6 +40,7 @@ from app.modules.auth.rbac import get_current_account, require_roles
 from app.modules.auth.repository import SYSTEM_AUTHOR_LABEL, get_author_display_names
 from app.modules.balances.accrual import add_years, working_year_containing
 from app.modules.balances.service import (
+    BALANCE_EDITOR_ROLES,
     FORECAST_HORIZON_YEARS,
     MAIN_LEAVE_TYPE_CODE,
     BalanceEntryError,
@@ -73,7 +74,7 @@ router = APIRouter(
     prefix="/api/employees/{employee_id}/balances", tags=["balances"], responses=AUTH_RESPONSES
 )
 
-_require_balance_editor = require_roles("hr_admin")
+_require_balance_editor = require_roles(*BALANCE_EDITOR_ROLES)
 
 @router.get("", response_model=EmployeeBalancesOut, responses=error_responses(400, 404))
 async def get_employee_balances(

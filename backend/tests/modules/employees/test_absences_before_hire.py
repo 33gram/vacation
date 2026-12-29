@@ -12,6 +12,7 @@ from app.models.account import Account
 from app.models.employee import Employee
 from app.modules.requests.decision import reject_leave_request
 from tests.modules.auth.factories import bearer_header, make_account, make_department
+from tests.modules.employees.helpers import employee_update
 from tests.modules.requests.helpers import kind_by_code, load_calendar
 from tests.modules.requests.test_leave_usage import Case, D, _case, _clock
 
@@ -34,18 +35,9 @@ class Card:
         employee = await self.employee()
         return await self.client.put(
             f"/api/employees/{employee.id}",
-            json={
-                "full_name": employee.full_name,
-                "personnel_number": employee.personnel_number,
-                "department_id": self.department_id,
-                "position": employee.position,
-                "hire_date": hired.isoformat(),
-                "manager_id": employee.manager_id,
-                "email": employee.email,
-                "work_schedule_type": employee.work_schedule_type,
-                "auth_type": "ldap",
-            }
-            | fields,
+            json=employee_update(
+                employee, department_id=self.department_id, hire_date=hired, **fields
+            ).model_dump(mode="json"),
             headers=bearer_header(actor or await self.case.actor()),
         )
 
@@ -166,7 +158,8 @@ async def test_an_absence_on_the_new_hire_date_itself_does_not_hinder(card, hire
 
 @pytest.mark.parametrize("hired", [LATER, D(2026, 12, 5)])
 async def test_an_unchanged_or_an_earlier_hire_date_is_not_checked(card, hired) -> None:
-    """Записанное отсутствие уже раньше даты приёма (через Систему так не бывает): правка других
+    """Записанное отсутствие уже раньше даты приёма (с `T-M3-36` через Систему так не
+    получить, остаются прежние записи и прямой SQL): правка других
     полей и перенос даты на более раннюю проходят."""
     await _approved(card.case)
     (await card.employee()).hire_date = LATER

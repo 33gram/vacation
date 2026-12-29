@@ -881,7 +881,7 @@ describe("the balance block of a dismissed employee (FR-EMP-004/10, T-M1-37)", (
   });
 });
 
-describe("a hire date after the termination date (FR-EMP-004/3, PR #207 review)", () => {
+describe("a refused hire date (FR-EMP-004/3, FR-BAL-003/3, FR-EMP-001/9)", () => {
   it.each([
     [400, "Дата приёма не может быть позже даты увольнения (15.06.2026)."],
     // `FR-BAL-003/3`: текст с точкой с запятой и двоеточиями виден целиком.

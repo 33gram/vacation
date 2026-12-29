@@ -4,7 +4,8 @@
 Идёт настоящий путь: заявки, их согласование и правка карточки через сервисы. Ожидаемое начисление
 считает независимая модель ниже (`accrued`), а не функции модуля остатка. ГРАНИЦЫ случайных
 историй: только основной вид, норма 28, без начального остатка из импорта и без параллельных
-запросов (гонки - `tests/test_concurrent_hire_date.py`).
+запросов (гонки - `tests/test_concurrent_hire_date.py`). Переход даты приёма между 28 и 29 февраля
+из свойства исключён требованием (`FR-BAL-003/2`), генератор его отдельно не отсекает.
 """
 
 from __future__ import annotations
@@ -20,11 +21,13 @@ from sqlalchemy import func, select
 
 from app.models.employee import Employee
 from app.models.leave_balance_entry import USAGE, USAGE_REVERSAL, LeaveBalanceEntry
+from app.models.leave_type import LeaveType
 from app.modules.balances.service import (
     accrue_before_read,
     adjust_balance,
     get_display_balances,
     get_working_year,
+    import_initial_balance,
 )
 from app.modules.employees.employee_service import deactivate_employee, update_employee
 from app.modules.requests.before_hire import AbsencesBeforeHireError
@@ -34,9 +37,10 @@ from app.modules.requests.transfer import (
     create_transfer_request,
     usage_deadline,
 )
-from app.schemas.employee import EmployeeDeactivate, EmployeeUpdate
+from app.schemas.employee import EmployeeDeactivate
 from app.schemas.leave_request import LeaveTransferCreate
 from tests.modules.auth.factories import bearer_header, make_department
+from tests.modules.employees.helpers import employee_update
 from tests.modules.requests.helpers import kind_by_code, load_calendar
 from tests.modules.requests.test_leave_usage import DAY, Case, D, _case, _clock
 
@@ -100,17 +104,7 @@ class Person:
         await update_employee(
             self.session,
             employee.id,
-            EmployeeUpdate(
-                full_name=employee.full_name,
-                personnel_number=employee.personnel_number,
-                department_id=self.department_id,
-                position=employee.position,
-                hire_date=hired,
-                manager_id=employee.manager_id,
-                email=employee.email,
-                work_schedule_type=employee.work_schedule_type,
-                auth_type="ldap",
-            ),
+            employee_update(employee, department_id=self.department_id, hire_date=hired),
             actor=await self.case.actor(),
         )
         self.hired = hired
@@ -124,7 +118,7 @@ class Person:
         )
         self.last_day = last_day
 
-    async def adjust(self, quantity: int, on: datetime.date) -> None:
+    async def adjust(self, quantity: int | str, on: datetime.date) -> None:
         start, end = await get_working_year(self.session, self.case.ctx.employee_id, on)
         await adjust_balance(
             self.session,
@@ -138,6 +132,16 @@ class Person:
             entry_date=on,
         )
         self.adjustments.append((on, Decimal(quantity)))
+
+    async def import_balance(self, quantity: int, on: datetime.date, kind: LeaveType) -> None:
+        await import_initial_balance(
+            self.session,
+            employee_id=self.case.ctx.employee_id,
+            leave_type_id=kind.id,
+            quantity=Decimal(quantity),
+            actor_account_id=self.case.ctx.hr_account_id,
+            entry_date=on,
+        )
 
     async def leave(self, today: datetime.date, days: int, start: datetime.date):
         request = await self.case.leave(days, start)
@@ -377,6 +381,58 @@ async def test_known_boundary_a_new_hire_date_may_leave_a_minus_and_it_is_shown(
         as_of=TODAY,
     )
     assert {year: days for year, days in shown.by_year.items() if days} == {D(2026, 8, 3): -18}
+
+
+@pytest.mark.parametrize(
+    ("hired", "moved", "last_day", "initial", "left", "right"),
+    [
+        (D(2025, 2, 28), D(2024, 2, 29), D(2025, 4, 11), None, "4.67", "2.33"),
+        (D(2024, 2, 29), D(2025, 2, 28), D(2025, 4, 11), None, "2.33", "4.67"),
+        (D(2024, 2, 29), D(2023, 2, 28), D(2025, 6, 20), 5, "12.00", "9.66"),
+    ],
+)
+async def test_known_boundary_between_the_28th_and_the_29th_of_february(
+    db_session, monkeypatch, hired, moved, last_day, initial, left, right
+) -> None:
+    """Исключение `FR-BAL-003/2` (`PR #222 review`, С3): год с 28 февраля сохраняется вместе с
+    шагами, сдвинутыми на день. Увольнение оформлено через три дня после последнего дня, когда
+    начисление уже прошло дальше. Исправляет корректировка."""
+    person = await _person(db_session, hired)
+    if initial is not None:  # остаток 5 на 11.04.2025, в тот же день заведена карточка
+        card = D(2025, 4, 11)
+        _clock(monkeypatch, card)
+        (await person.employee()).created_at = datetime.datetime(2025, 4, 11, tzinfo=datetime.UTC)
+        await person.import_balance(initial, card, person.case.kind)
+    today = last_day + 3 * DAY
+    _clock(monkeypatch, today)
+    await accrue_before_read(db_session, employee_id=person.case.ctx.employee_id, as_of=today)
+    await person.fire(last_day)
+
+    await person.move(moved)
+
+    assert await person.case.total(last_day) == Decimal(left)
+    if initial is None:
+        assert person.expected(last_day) == Decimal(right)
+    await person.adjust(str(Decimal(right) - Decimal(left)), last_day)
+    assert await person.case.total(last_day) == Decimal(right)
+
+
+async def test_the_initial_balance_of_another_kind_does_not_hinder(person) -> None:
+    """`FR-BAL-003/3` (`PR #222 review`, С6): импортирован отгул 5 дней. Смена даты проходит,
+    остаток стоит на прежнем году, всего по-прежнему 5."""
+    time_off = await kind_by_code(person.session, "time_off")
+    await person.import_balance(5, TODAY, time_off)
+
+    await person.move(MOVED)
+
+    shown = await get_display_balances(
+        person.session,
+        person.case.ctx.employee_id,
+        time_off.id,
+        current_year_start=MOVED,
+        as_of=TODAY,
+    )
+    assert (shown.by_year, shown.total, shown.netted) == ({HIRED: 5}, 5, 0)
 
 
 # --- свойство на случайных историях ---------------------------------------------------------------

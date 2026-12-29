@@ -19,8 +19,8 @@ from app.models.employee import Employee
 from app.modules.employees.employee_service import update_employee
 from app.modules.requests.before_hire import AbsencesBeforeHireError
 from app.modules.requests.service import LeaveRequestError
-from app.schemas.employee import EmployeeUpdate
 from tests.business_day import seeded_business_today
+from tests.modules.employees.helpers import employee_update
 from tests.test_concurrent_overlap import DAY, World, world_fixture
 
 __all__ = ["world_fixture"]  # фикстура `world`
@@ -42,17 +42,7 @@ async def later(world: World):
         await update_employee(
             session,
             employee.id,
-            EmployeeUpdate(
-                full_name=employee.full_name,
-                personnel_number=employee.personnel_number,
-                department_id=department.id,
-                position=employee.position,
-                hire_date=world.new_hire,
-                manager_id=employee.manager_id,
-                email=employee.email,
-                work_schedule_type=employee.work_schedule_type,
-                auth_type="ldap",
-            ),
+            employee_update(employee, department_id=department.id, hire_date=world.new_hire),
             actor=await session.get_one(Account, world.hr_id),
         )
 

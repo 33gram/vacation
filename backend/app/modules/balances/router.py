@@ -36,11 +36,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db_session
 from app.models.account import Account
 from app.models.leave_type import LeaveType
+from app.modules.auth.hr_authority import (
+    HR_ADMIN,
+    SYSTEM_ADMIN,
+    may_edit_balance,
+    who_edits_balance,
+)
 from app.modules.auth.rbac import get_current_account, require_roles
 from app.modules.auth.repository import SYSTEM_AUTHOR_LABEL, get_author_display_names
 from app.modules.balances.accrual import add_years, working_year_containing
 from app.modules.balances.service import (
-    BALANCE_EDITOR_ROLES,
     FORECAST_HORIZON_YEARS,
     MAIN_LEAVE_TYPE_CODE,
     BalanceEntryError,
@@ -74,7 +79,8 @@ router = APIRouter(
     prefix="/api/employees/{employee_id}/balances", tags=["balances"], responses=AUTH_RESPONSES
 )
 
-_require_balance_editor = require_roles(*BALANCE_EDITOR_ROLES)
+# Роли, у которых право бывает; чей остаток - решает `may_edit_balance` (`FR-BAL-004/3`).
+_require_balance_editor = require_roles(HR_ADMIN, SYSTEM_ADMIN)
 
 @router.get("", response_model=EmployeeBalancesOut, responses=error_responses(400, 404))
 async def get_employee_balances(
@@ -297,6 +303,13 @@ async def adjust_employee_balance(
     employee = await employee_service.get_employee(session, employee_id)
     if employee is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сотрудник не найден")
+    # До любой записи, в том числе до начисления перед чтением (раздел 13 п. 90).
+    if not await may_edit_balance(session, account, employee_id):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Править остаток этого сотрудника вы не вправе. Это делает "
+            f"{who_edits_balance(account, employee_id)}.",
+        )
     if await session.get(LeaveType, payload.leave_type_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Вид отпуска не найден")
     zone = await business_zone(session)

@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from app.models.account import ROLES, Account
 from app.models.leave_balance_entry import LeaveBalanceEntry
-from app.modules.balances.service import BALANCE_EDITOR_ROLES, import_initial_balance
+from app.modules.balances.service import import_initial_balance
 from app.modules.employees.employee_service import PRIVILEGED_VIEW_ROLES
 from app.modules.employees.import_service import _parse_balance
 from tests.modules.auth.factories import bearer_header, make_account, make_employee
@@ -153,7 +153,7 @@ async def test_who_may_change_the_hire_date_with_an_initial_balance(imported, ro
     """`FR-BAL-003/5`: вводит только тот, кто корректирует остаток (раздел 7); прочим правящим
     карточку - 403 без значения остатка, с введённым числом и без него."""
     actor = await _actor(imported, role)
-    if role in BALANCE_EDITOR_ROLES:
+    if role == "hr_admin":
         assert (await imported.put(MOVED, actor=actor, initial_balance=4)).status_code == 200
         return
 
@@ -214,7 +214,7 @@ async def test_who_receives_the_initial_balance_with_the_card(imported, role) ->
         f"/api/employees/{employee_id}", headers=bearer_header(await _actor(imported, role))
     )
 
-    if role in BALANCE_EDITOR_ROLES:
+    if role == "hr_admin":
         assert response.json()["initial_balance"] == {"on_date": "2026-06-10", "quantity": "5.00"}
     else:
         assert response.json().get("initial_balance") is None

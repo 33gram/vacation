@@ -13,8 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account
 from app.models.employee import Employee
+from app.modules.auth.hr_authority import may_edit_balance, who_edits_balance
 from app.modules.balances.service import (
-    BALANCE_EDITOR_ROLES,
     BalanceConflictError,
     get_initial_balance,
 )
@@ -23,11 +23,7 @@ from app.schemas.employee import EmployeeUpdate
 
 
 class InitialBalanceForbiddenError(Exception):
-    """403: вводить начальный остаток вправе только тот, кто правит остаток (`FR-BAL-004`)."""
-
-
-def may_enter_initial_balance(actor: Account) -> bool:
-    return actor.role in BALANCE_EDITOR_ROLES
+    """403: вводить начальный остаток вправе только тот, кто правит остаток (`FR-BAL-004/3`)."""
 
 
 async def check_initial_balance(
@@ -39,9 +35,10 @@ async def check_initial_balance(
     какой остаток верен по новой дате, знает только HR. Отказ по праву действующего значения не
     называет."""
     entered = payload.initial_balance
-    if entered is not None and not may_enter_initial_balance(actor):
+    may_enter = await may_edit_balance(session, actor, employee.id)
+    if entered is not None and not may_enter:
         raise InitialBalanceForbiddenError(
-            "initial_balance: Начальный остаток вводит HR-администратор."
+            f"initial_balance: Начальный остаток вводит {who_edits_balance(actor, employee.id)}."
         )
     if payload.hire_date == employee.hire_date:
         if entered is not None:
@@ -56,10 +53,11 @@ async def check_initial_balance(
                 "initial_balance: Начального остатка у сотрудника нет: уточнять нечего."
             )
         return
-    if not may_enter_initial_balance(actor):
+    if not may_enter:
         raise InitialBalanceForbiddenError(
             "hire_date: У сотрудника есть начальный остаток, вместе с датой приёма его вводят "
-            "заново. Это делает HR-администратор. Остальные поля можно менять."
+            f"заново. Это делает {who_edits_balance(actor, employee.id)}. "
+            "Остальные поля можно менять."
         )
     if payload.hire_date > initial.on_date:
         raise BalanceConflictError(

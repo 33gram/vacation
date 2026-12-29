@@ -24,6 +24,7 @@ from app.core.security import hash_password
 from app.models.account import Account
 from app.models.department import Department
 from app.models.employee import Employee
+from app.modules.auth.hr_authority import may_edit_balance
 from app.modules.auth.password_policy import validate_password_strength
 from app.modules.auth.rbac import is_in_management_chain, list_subordinate_employee_ids
 from app.modules.auth.repository import (
@@ -52,7 +53,6 @@ from app.modules.employees.access_rights import (
 from app.modules.employees.hire_date_change import (
     balance_change_date,
     check_initial_balance,
-    may_enter_initial_balance,
 )
 from app.modules.employees.unique_violations import (
     UniqueValueConflictError,
@@ -181,7 +181,7 @@ async def to_employee_out(
         raise EmployeeAccountMissingError(f"У сотрудника {employee.id} нет учётной записи")
     initial = (
         await get_initial_balance(session, employee.id)
-        if may_enter_initial_balance(viewer)
+        if await may_edit_balance(session, viewer, employee.id)
         else None
     )
     return EmployeeCardOut(

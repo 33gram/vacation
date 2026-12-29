@@ -129,10 +129,6 @@ ALREADY_ACCRUED_ENTRY_TYPES = (ACCRUAL, RECALCULATION)
 # Действующий начальный остаток - сумма этих событий (`get_initial_balance`).
 INITIAL_BALANCE_ENTRY_TYPES = (INITIAL_IMPORT, INITIAL_CORRECTION)
 
-# Кто правит остаток вручную (строка «Ручная корректировка остатка» матрицы раздела 7) и вводит
-# начальный остаток при смене даты приёма (`FR-BAL-003/5`).
-BALANCE_EDITOR_ROLES = ("hr_admin",)
-
 # События, ПОРОЖДЁННЫЕ АВТОМАТИЧЕСКИМ НАЧИСЛЕНИЕМ, а не решением человека: шаг начисления
 # (`accrual`) и закрытие рабочего года при пересчёте (`recalculation`, арифметика над прежними
 # шагами, `T-M2-32`). Предупреждение об увольнении (`count_entries_after_date`, `FR-EMP-004/11`,
